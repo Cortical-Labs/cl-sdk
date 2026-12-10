@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import logging
-import os
-import warnings
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
-from typing import Any, Final, overload
+from typing import TYPE_CHECKING, Any, Final, overload
 
 import numpy as np
 from dotenv import load_dotenv
@@ -16,6 +14,9 @@ _FRAME_TIME_US = 20
 
 _logger = logging.getLogger("cl")
 """ (Simulator) Logger for debugging purposes. """
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Read possible variables from .env file
 load_dotenv()
@@ -78,6 +79,27 @@ class Stim:
             return self.__dict__ == other.__dict__
         return NotImplemented
 
+class _LazySpikeSamples:
+    """SDK only, allows lazy loading of spike samples when accessed."""
+
+    def __init__(self, loader: Callable[[], tuple[float, np.ndarray]]) -> None:
+        self._loader: Callable[[], tuple[float, np.ndarray]] | None = loader
+        self._channel_mean_sample: float | None = None
+        self._samples: np.ndarray | None = None
+
+    def load(self) -> tuple[float, np.ndarray]:
+        """Materialize the waveform and its channel mean."""
+        if self._samples is None:
+            assert self._loader is not None, "Spike waveform loader is missing"
+            channel_mean_sample, samples = self._loader()
+            self._channel_mean_sample = float(channel_mean_sample)
+            self._samples = np.asarray(samples, dtype=np.float32)
+            self._loader = None
+        assert self._channel_mean_sample is not None
+        assert self._samples is not None
+        return self._channel_mean_sample, self._samples
+
+
 class Spike:
     """
     A Spike object is created for each spike detected by the system.
@@ -109,19 +131,12 @@ class Spike:
     In the Simulator, this is the mean of `samples`.
     """
 
-    samples: np.ndarray[tuple[int], np.dtype[np.float32]]
-    """
-    Numpy array of 75 floating point µV sample zero-centered values around
-    timestamp. This involves 25 samples before the spike and 50 samples
-    after the spike.
-    """
-
     def __init__(
         self,
-        timestamp:           int,
-        channel:             int,
+        timestamp          : int,
+        channel            : int,
         channel_mean_sample: float,
-        samples:             np.ndarray[tuple[int], np.dtype[np.float32]]
+        samples            : np.ndarray[tuple[int], np.dtype[np.float32]] | _LazySpikeSamples,
         ) -> None:
         """
         @private -- hide from docs
@@ -129,7 +144,28 @@ class Spike:
         self.timestamp           = int(timestamp)
         self.channel             = int(channel)
         self.channel_mean_sample = float(channel_mean_sample)
-        self.samples             = samples
+        self._samples: np.ndarray | _LazySpikeSamples = samples
+
+    @property
+    def samples(self) -> np.ndarray[tuple[int], np.dtype[np.float32]]:
+        """
+        Numpy array of 75 floating point µV sample zero-centered values around
+        timestamp. This involves 25 samples before the spike and 50 samples
+        after the spike.
+        """
+        if isinstance(self._samples, _LazySpikeSamples):
+            channel_mean_sample, samples = self._samples.load()
+            self.channel_mean_sample     = float(channel_mean_sample)
+            self._samples = samples
+        assert isinstance(self._samples, np.ndarray)
+        return self._samples
+
+    @samples.setter
+    def samples(self, samples: np.ndarray) -> None:
+        """Replace the cached waveform."""
+        if samples is None:
+            raise TypeError("Cannot delete the samples property.")
+        self._samples = np.asarray(samples, dtype=np.float32)
 
     def __repr__(self) -> str:
         return f"Spike(timestamp={self.timestamp}, channel={self.channel})"
@@ -212,6 +248,10 @@ class DetectionResult:
 class ChannelSet:
     """
     Stores a set of channels for stimulation.
+
+    All channel indices from `0` through `63` are valid members. Grounded channels `0`, `7`, `56`
+    and `63`, and the reference channel `4`, cannot be stimulated and will be ignored if included
+    in a `ChannelSet`.
 
     Args:
         *channels: One or more channels as int provided as separate arguments
@@ -374,8 +414,8 @@ class StimDesign:
 
     Constraints:
     - `duration_us` must be positive and evenly divisible by `20` us.
-    - `current_uA` must be less than or equal to `3.0` uA in absolute terms (i.e. range `-3.0` to `3.0`).
-    - Total charge must not exceed `3.0` nanocoulombs (nC).
+    - `current_uA` must be less than or equal to `9.0` uA in absolute terms (i.e. range `-9.0` to `9.0`).
+    - Charge per pulse component must not exceed `3.0` nanocoulombs (nC).
 
     For example:
 
@@ -395,14 +435,14 @@ class StimDesign:
     ```
     """
 
-    _CURRENT_LIMIT_UA: float = 3.0
+    _CURRENT_LIMIT_UA: float = 9.0
     """ (Simulator only) Maximum absolute stim current in microampere (uA). """
 
     _DURATION_BIN_US: int  = 20
     """ (Simulator only) Pulse width granularity in microseconds (us). """
 
     _PHASE_CHARGE_INJECTION_LIMIT_PC: float  = 3000.0
-    """ (Simulator only) Maximum charge delivery across all phases in picocoulombs (pC), where (us * uA = pC). """
+    """ (Simulator only) Maximum charge per phase in picocoulombs (pC), where (us * uA = pC). """
 
     duration_us: int
     """ Total stimulation duration in microseconds (us). """
@@ -465,7 +505,7 @@ class StimDesign:
     def _validate(self, durations, currents) -> None:
         """ (Simulator only) Validate the stim and raise a ValueError if needed. """
         for i, (duration_us, current_uA) in enumerate(zip(durations, currents)):
-            # Total charge
+            # Phase charge
             charge_pC = current_uA * duration_us
             if abs(charge_pC) > self._PHASE_CHARGE_INJECTION_LIMIT_PC:
                 raise ValueError(
@@ -562,7 +602,7 @@ class BurstDesign:
 from ._sim._closed_loop import Loop, LoopTick
 from ._sim._stim_plan import StimPlan
 from .neurons import Neurons
-from .util import RecordingView
+from .recording_view import RecordingView
 from .recording import Recording
 from .data_stream import DataStream
 from .error import (
@@ -634,10 +674,6 @@ def open(take_control: bool = True, wait_until_recordable: bool = True) -> Gener
             yield neurons
 
         finally:
-            # Explicitly close the Neurons object after exiting the context.
-            # This stops WebSocket server and data producer subprocesses.
-            neurons.close()
-
             # Restore the garbage collector to the state it was in before we started
             if gc_was_enabled:
                 gc.enable()

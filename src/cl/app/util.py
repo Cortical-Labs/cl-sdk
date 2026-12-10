@@ -10,6 +10,35 @@ from typing import Any
 
 from .model import StimDesignModel, StimPulseComponentModel
 
+def _missing_config_fields(
+    full_value: Any,
+    provided_value: Any,
+    path: str = "",
+) -> list[str]:
+    """Find fields populated by Pydantic defaults instead of the raw config.
+
+    The web configuration manager treats fields with defaults as required. Comparing the complete
+    model dump with the fields explicitly set by the input finds the same omissions in nested models
+    and lists before deployment.
+    """
+    if isinstance(full_value, dict) and isinstance(provided_value, dict):
+        missing_fields: list[str] = []
+        for key, value in full_value.items():
+            field_path = f"{path}.{key}" if path else str(key)
+            if key not in provided_value:
+                missing_fields.append(field_path)
+                continue
+            missing_fields.extend(_missing_config_fields(value, provided_value[key], field_path))
+        return missing_fields
+
+    if isinstance(full_value, list) and isinstance(provided_value, list):
+        missing_fields = []
+        for index, (full_item, provided_item) in enumerate(zip(full_value, provided_value)):
+            missing_fields.extend(_missing_config_fields(full_item, provided_item, f"{path}[{index}]"))
+        return missing_fields
+
+    return []
+
 def run_migrations(
     config_dict: dict[str, Any],
     migrations : dict[int, Callable[[dict[str, Any]], None]],

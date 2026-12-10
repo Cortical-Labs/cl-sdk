@@ -1,0 +1,96 @@
+:root {
+    --page-colour: #000;
+    --page-background-colour: #ffffff;
+    --page-background-colour-alt: #ffffff;
+    --grid-colour: #ddd;
+    --electrode-background-colour: #fff;
+    --electrode-min-max-colour: #4c4c4c;
+    --electrode-3d-min-max-colour: #cbcbcb;
+    --electrode-3d-cell-outline-colour: #cccccc;
+    --electrode-spike-indicator-colour: #000000;
+    --electrode-spike-fill-colour: #78ff5e;
+    --electrode-spike-flash-colour: #ddd;
+    --electrode-stim-colour: #000000;
+    --electrode-stim-fill-colour: #41ffff;
+    --canvas-3d-filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.2));
+    --standalone-html-height: auto;
+    --standalone-body-height: 100dvh;
+    --standalone-renderer-height: 100vh;
+    --standalone-visible-range-label-width: 140px;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --page-colour: rgb(224, 224, 224);
+        --page-background-colour: #000000;
+        --page-background-colour-alt: #000000;
+        --grid-colour: #444;
+        --electrode-background-colour: #000;
+        --electrode-min-max-colour: #e0e0e0;
+        --electrode-3d-min-max-colour: #b0b0b0;
+        --electrode-3d-cell-outline-colour: #bbbbbb;
+        --electrode-spike-indicator-colour: #48ff00;
+        --electrode-spike-fill-colour: #48ff00;
+        --electrode-spike-flash-colour: #505050;
+        --electrode-stim-colour: #00ffff;
+        --electrode-stim-fill-colour: #00ffff;
+        --canvas-3d-filter: none;
+    }
+}
+
+html {
+    height: var(--standalone-html-height);
+    color: var(--page-colour);
+    background-color: var(--page-background-colour);
+}
+
+body {
+    height: var(--standalone-body-height);
+    background: linear-gradient(var(--page-background-colour), var(--page-background-colour), var(--page-background-colour-alt));
+}
+
+::backdrop {
+    background: linear-gradient(var(--page-background-colour), var(--page-background-colour), var(--page-background-colour-alt));
+}
+
+input[type='range']::-webkit-slider-runnable-track {
+    -webkit-appearance: none;
+    appearance: none;
+    background: #777;
+    height: 0.5rem;
+    border-radius: 0.25rem;
+}
+
+input[type='range']::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 1rem;
+    height: 1rem;
+    margin-top: -0.25rem;
+}
+
+#renderer {
+    width: 100vw;
+    height: var(--standalone-renderer-height);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+}
+
+#controls {
+    position: absolute;
+    bottom: 0;
+    margin: 5px auto;
+    text-align: center;
+}
+
+#visible_range_in {
+    width: 400px;
+    max-width: 60vw;
+    vertical-align: middle;
+}
+
+#visible_range_label {
+    display: inline-block;
+    min-width: var(--standalone-visible-range-label-width);
+    text-align: right;
+}

@@ -1,6 +1,6 @@
 [project]
 name = "cl-sdk"
-version = "1.0.0"
+version = "1.0.1"
 authors = [
     { name="Cortical Labs Pte Ltd", email="info@corticallabs.com" },
 ]
@@ -8,12 +8,16 @@ description = "Simulator for the Cortical Labs cl API"
 readme = "README.md"
 requires-python = ">=3.12.0"
 classifiers = [
-    "License :: Other/Proprietary License",
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
-license = { text = "CC BY-NC 4.0" }
-license-files = ["LICEN[CS]E*"]
+license = "CC-BY-NC-4.0 AND MIT AND MIT-0 AND BSD-2-Clause AND BSD-3-Clause"
+license-files = [
+    "LICEN[CS]E*",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSES/*/LICENSE",
+    "LICENSES/*/*.txt",
+]
 dependencies = [
     "numpy",
     "msgpack",
@@ -34,6 +38,7 @@ dependencies = [
 test = [
     "pytest",
     "pytest_mock",
+    "pytest-timeout",
     "inline_snapshot[black]",
     "pdoc"
 ]
@@ -44,7 +49,7 @@ Documentation = "https://docs.corticallabs.com"
 Source = "https://github.com/Cortical-Labs/cl-sdk"
 
 [build-system]
-requires = ["hatchling >= 1.26"]
+requires = ["hatchling >= 1.27"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
@@ -59,4 +64,6 @@ include = [
     "pyproject.toml",
     "README.md",
     "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSES",
 ]

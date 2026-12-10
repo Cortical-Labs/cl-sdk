@@ -6,6 +6,8 @@ import logging
 import sys
 from pathlib import Path
 
+from ..util import _missing_config_fields
+
 def _setup_visualiser(app_id: str, web_path: Path):
     from cl import Neurons
     from cl.util import in_vscode
@@ -32,9 +34,10 @@ def _setup_visualiser(app_id: str, web_path: Path):
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{app_id} Visualiser</title>
-    <link rel="stylesheet" href="/visualiser/visualiser-base.css">
+    <link rel="stylesheet" href="/visualiser/css/common.css">
+    <link rel="stylesheet" href="/visualiser/css/applications/visualiser-base.css">
     {f"<style>{css_path.read_text()}</style>" if css_path.is_file() else ""}
-    <script src="/visualiser/msgpack-lite-numpy.js"></script>
+    <script src="/visualiser/js/msgpack-lite-numpy.js"></script>
 </head>
 
 <body>
@@ -50,7 +53,7 @@ def _setup_visualiser(app_id: str, web_path: Path):
     const uniqueId = "visualiser";
     const sshIp    = {json.dumps(ssh_ip)};
 </script>
-<script src="/visualiser/engine.mjs"></script>
+<script src="/visualiser/js/engine.mjs"></script>
 
 </html>
 """
@@ -141,6 +144,18 @@ def _main() -> int:
 
     if not isinstance(config, BaseApplicationConfig):
         print("Error: Failed to validate configuration JSON against the application's config schema", file=sys.stderr)
+        return 1
+
+    missing_fields = _missing_config_fields(
+        config.model_dump(),
+        config.model_dump(exclude_unset=True),
+    )
+    if missing_fields:
+        print(
+            "Error: Configuration JSON omits fields required by the system "
+            f"configuration editor: {', '.join(missing_fields)}",
+            file=sys.stderr,
+        )
         return 1
 
     neurons = Neurons._get_instance()

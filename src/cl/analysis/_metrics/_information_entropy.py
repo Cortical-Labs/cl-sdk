@@ -13,6 +13,12 @@ def _analyse_information_entropy(
     """
     See RecordingView.analyse_information_entropy()
     """
+    if bin_size_sec <= 0:
+        raise ValueError("bin_size_sec must be greater than zero")
+    if log_base is not None:
+        if not np.isfinite(log_base) or log_base <= 0 or log_base == 1:
+            raise ValueError("log_base must be positive and other than 1")
+
     sampling_frequency = recording._analysis_cache.metadata.sampling_frequency
     bin_size_frames    = max(1, int(round(bin_size_sec * sampling_frequency)))
     spike_counts_array = recording._analysis_cache.get_spike_count_per_time_bin(

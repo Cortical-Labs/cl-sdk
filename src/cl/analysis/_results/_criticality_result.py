@@ -7,7 +7,6 @@ import numpy as np
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
-    from matplotlib.lines import Line2D
 
 from .. import (
     Array1DInt,
@@ -147,7 +146,7 @@ class AnalysisResultCriticality(AnalysisResult):
     """ Estimated branching ratio. """
 
     time_lags_k: Array1DFloat
-    """ Time lags used for slop estimation (parameter "k"). """
+    """ Time lags used for slope estimation (parameter "k"). """
 
     time_lags_slopes: Array1DFloat
     """ Regression slopes for each time lag. """
@@ -370,6 +369,7 @@ class AnalysisResultCriticality(AnalysisResult):
         """
         import matplotlib.pyplot as plt
         from matplotlib.gridspec import GridSpec
+        from matplotlib.lines import Line2D
 
         # Reference results data
         avg_profiles     = self.mean_spike_counts_per_bin_by_duration
@@ -471,9 +471,8 @@ class AnalysisResultCriticality(AnalysisResult):
         save_path:  str | None          = None,
         ax:         Axes | None         = None
         ) -> Axes:
-        ...
         """
-        Creates a plot of Deviation from Criticality Coefficient (DCC).
+        Creates a plot of the branching-ratio fit.
 
         Args:
             figsize:   Size of the plot figure.
@@ -481,7 +480,7 @@ class AnalysisResultCriticality(AnalysisResult):
             save_path: Path to the save the plot instead of showing it.
             ax:        Axes draw the plots. (Defaults to None).
 
-        Return:
+        Returns:
             Axes: Axes on which the plot was drawn.
         """
         import matplotlib.pyplot as plt

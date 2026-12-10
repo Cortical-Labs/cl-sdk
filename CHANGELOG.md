@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.0.1]
+
+### Changed
+
+- `RecordingView.plot_spike()` is deprecated. Use `cl.util.plot_spike()` instead.
+- Reference channel `4` cannot be stimulated and will be ignored if included in a `ChannelSet`. This is in addition to existing non-stimmable ground channels `0`, `7`, `56` and `63`.
+- Slow data sources no longer cause simulator reads to time out. In real-time mode, wall-clock time sets the target pace and data availability limits progress. In accelerated-time mode, progress is limited by data availability and system speed.
+- Improved `cl.playback` visualisation smoothness with playback speed `<1.0x`.
+- Improved `cl.app.pack` and `cl.app.run` JSON config validation feedback.
+- `Spike.samples` loads on access from raw-frames buffer rather than requiring data sources to specify this, aligning with CL1.
+- Fixed `RecordingView.analyse_firing_stats` reporting incorrect firing rate when `bin_size_sec != 1`.
+- Fixed `RecordingView.analyse_functional_connectivity` calculates betweenness using edge weights rather than distances; now uses positive edges with inverse-correlation distances (`1/r`).
+- Added `RecordingView.analyse_functional_connectivity` optional keyword arguments for `mode` and `random_seed`.
+- Fixed `RecordingView.analyse_spike_triggered_histogram` duration used to calculate channel firing rates to respect user set timestamp limits, rather than always using the full recording duration. Refer to function docs for how this is handled.
+- Fixed `RecordingView.analyse_criticality` to handle missing avalanche sizes correctly.
+- Misc analysis validation hardening and minor bug fixes.
+- Fixed `Neurons.read()` failing to read more than 131072 samples at once.
+- Fixed minor issue with visualiser not displaying stimulation markers occasionally.
+- Fixed `cl.playback` module performance and visualisation issues.
+- Fixed `cl.Loop` not consuming full final tick interval before returning.
+
 ## [1.0.0]
 
 ### Added

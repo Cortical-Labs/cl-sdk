@@ -24,6 +24,10 @@ def _analyse_criticality(
     """
     See RecordingView.analyse_neural_avalanche()
     """
+    if bin_size_sec <= 0:
+        raise ValueError("bin_size_sec must be greater than zero")
+    if not 0 <= percentile_threshold <= 1:
+        raise ValueError("percentile_threshold must be in [0, 1]")
     from .._metrics._mea_layout import (
         _COMMON_GROUND_CHANNELS,
         _COMMON_REFERENCE_CHANNELS,
@@ -34,6 +38,8 @@ def _analyse_criticality(
 
     sampling_frequency = recording._analysis_cache.metadata.sampling_frequency
     bin_size_frames    = int(bin_size_sec * sampling_frequency)
+    if bin_size_frames < 1:
+        raise ValueError("bin_size_sec must be at least one sample frame")
     excluded_channels  = _COMMON_GROUND_CHANNELS + _COMMON_REFERENCE_CHANNELS
     spike_count_array  = recording._analysis_cache.get_spike_count_per_time_bin(
         bin_size_frames,
@@ -47,9 +53,11 @@ def _analyse_criticality(
 
     # Calculate network activity and define threshold based on specified percentile
     # Network activity is the total spike counts for each time bin (sum across channels)
-    assert 0 <= percentile_threshold <= 1, f"Percentile {percentile_threshold} is out of range [0, 1]"
     network_activity   = spike_count_array.sum(axis=0)
-    activity_threshold = np.quantile(network_activity, q=percentile_threshold).item()
+    activity_threshold = (
+        np.quantile(network_activity, q=percentile_threshold).item()
+        if network_activity.size > 0 else 0.0
+        )
 
     # Avalanches are defined where network_activity > threshold, otherwise they are known as "intervals"
     avalanche_mask         = np.where((network_activity > activity_threshold), 1, 0)
@@ -436,11 +444,12 @@ def _fit_power_law(
             continue
 
         log_filtered_sum = float(np.sum(np.log(filtered_data)))
+        support          = np.arange(x0, xmax + 1)
 
         def log_likelihood_func(p_exponent):
             p_value = float(np.asarray(p_exponent).reshape(-1)[0])
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-                denominator = np.sum(np.power(unique_values, -p_value))
+                denominator = np.sum(np.power(support, -p_value))
             if denominator <= 0 or not np.isfinite(denominator):
                 return np.inf
             return p_value * log_filtered_sum + n * np.log(denominator)
@@ -454,13 +463,12 @@ def _fit_power_law(
 
         # Compute the cumulative distribution function (CDF) of the burst data
         bins    = np.arange(x0, xmax + 2)
-        support = np.arange(x0, xmax + 1)
         if bins.size < 2 or support.size == 0:
             continue
         data_cdf = np.cumsum(np.histogram(filtered_data, bins=bins)[0] / n)
 
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            denominator = np.sum(np.power(unique_values, -p_exponent_value))
+            denominator = np.sum(np.power(support, -p_exponent_value))
             if denominator <= 0 or not np.isfinite(denominator):
                 continue
             scaling_factor  = 1 / denominator
@@ -570,7 +578,7 @@ def _find_exclusion_bounds(
         if unique_bursts.size == 0 or support.size == 0:
             raise ValueError("Insufficient data within exclusion bounds.")
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            denominator = np.sum(np.power(unique_bursts, -power_law_exponent))
+            denominator = np.sum(np.power(support, -power_law_exponent))
             if denominator <= 0 or not np.isfinite(denominator):
                 raise ValueError("Invalid power-law normalization.")
             scaling_factor  = 1 / denominator
@@ -603,7 +611,7 @@ def _find_exclusion_bounds(
 class _ResultTimeLaggedSlopes(TypedDict):
     """ Results containing linear regression slopes for time-lagged activity data. """
     time_lags_k: Array1DFloat
-    """ Time lags used for slop estimation (parameter "k"). """
+    """ Time lags used for slope estimation (parameter "k"). """
 
     slopes: Array1DFloat
     """ Regression slopes for each time lag. """
@@ -728,7 +736,7 @@ def _estimate_branching_ratio(
 
     Args:
         activities_per_channel: List of 1D array of activity counts over time, each with shape (time_bins,).
-        max_lags_k:             Maximum number of time lags to consider for slop estimation (defaults to 40).
+        max_lags_k:             Maximum number of time lags to consider for slope estimation (defaults to 40).
         min_points_per_lag:     Minimum number of activity data points required for each time lag (defaults to 10).
 
     Returns:

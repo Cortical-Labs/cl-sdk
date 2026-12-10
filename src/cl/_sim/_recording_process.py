@@ -24,7 +24,13 @@ from typing import Any
 import numpy as np
 import tables
 
-from ._data_buffer import DEFAULT_FRAMES_PER_SECOND, DataStreamEventRecord, SharedDataBuffer
+from ._data_buffer import (
+    DEFAULT_FRAMES_PER_SECOND,
+    SPIKE_SAMPLES_AFTER,
+    DataStreamEventRecord,
+    SharedDataBuffer,
+    SpikeRecord,
+)
 from ._recording_writer import (
     DATA_STREAM_FLUSH_ROWS,
     DataStreamIndexRow,
@@ -32,6 +38,7 @@ from ._recording_writer import (
     SpikeRow,
     StimRow,
 )
+from ..sim._data_source import DEFAULT_UV_PER_SAMPLE_UNIT
 from ._subprocess import StdoutStatusWriter, read_ipc_message, start_ipc_command_reader
 
 _logger = logging.getLogger("cl.recording_process")
@@ -175,7 +182,8 @@ class _RecordingProcessWorker:
         self._attributes           = initial_attributes
         self._command_queue        = command_queue
         self._status_writer        = status_writer
-        self._auto_stop_ts         = auto_stop_timestamp   # 25kHz (for buffer comparison)
+        self._stop_timestamp        = auto_stop_timestamp   # Absolute external 25kHz timestamp
+        self._stop_command_received = False
 
         # H5 handles (set in _open_file)
         self._h5_file   : tables.File  | None = None
@@ -207,14 +215,11 @@ class _RecordingProcessWorker:
         # Signal that the subprocess is ready to receive data
         self._status_writer.put({"status": "ready"})
 
-        stop_ts: int | None = self._auto_stop_ts
-
         try:
             while True:
                 # 1) Drain the command queue
                 stop_cmd = self._process_commands()
                 if stop_cmd is not None:
-                    stop_ts = stop_cmd.stop_timestamp
                     self._attributes.update(stop_cmd.final_attributes)
                     self._final_ds_attrs = stop_cmd.data_stream_attributes
                     self._datastream_stop_count = stop_cmd.datastream_stop_count
@@ -222,15 +227,16 @@ class _RecordingProcessWorker:
                 # 2) Determine how far to read
                 buffer_write_ts = self._buffer.write_timestamp
                 target_ts       = buffer_write_ts
-                if stop_ts is not None:
-                    target_ts = min(target_ts, stop_ts)
+                if self._stop_timestamp is not None:
+                    target_ts = min(target_ts, self._stop_timestamp)
 
                 # 3) Read and write new data
-                self._poll_and_write(target_ts, stopping=(stop_ts is not None))
+                stopping = self._stop_timestamp is not None and target_ts >= self._stop_timestamp
+                self._poll_and_write(target_ts, stopping=stopping)
                 self._status_writer.put({"status": "progress", "read_ts": self._read_ts})
 
                 # 4) Check exit condition
-                if stop_ts is not None and self._read_ts >= stop_ts:
+                if self._stop_timestamp is not None and self._read_ts >= self._stop_timestamp:
                     break
 
                 # 5) Wait before next poll
@@ -253,6 +259,8 @@ class _RecordingProcessWorker:
             if isinstance(cmd, InitDataStreamCmd):
                 self._init_data_stream(cmd.stream_name, cmd.attributes)
             elif isinstance(cmd, StopCmd):
+                self._stop_timestamp = cmd.stop_timestamp
+                self._stop_command_received = True
                 stop_cmd = cmd
         return stop_cmd
 
@@ -264,11 +272,17 @@ class _RecordingProcessWorker:
         Buffer timestamps are at 25kHz (external rate) — no decimation or
         timestamp conversion needed.
 
-        When *stopping* is True, stims are read through *target_ts*
+        When *stopping* is True, stims are read up to *target_ts*
         (bypassing stim_write_timestamp) because the main process has finished
         writing all stims before sending the stop command.
         """
         assert self._buffer is not None
+
+        if stopping and self._include_spikes:
+            waveform_target = target_ts + SPIKE_SAMPLES_AFTER
+            if self._buffer.requested_timestamp < waveform_target:
+                self._buffer.requested_timestamp = waveform_target
+
         self._poll_data_stream_events(stop_count=self._datastream_stop_count)
 
         if target_ts <= self._read_ts:
@@ -276,7 +290,7 @@ class _RecordingProcessWorker:
             # (stim_write_timestamp can advance independently).
             if self._include_stims and self._h5_stims is not None:
                 buf_start = self._buffer.start_timestamp
-                stim_ceiling = (target_ts + 1) if stopping else min(target_ts, self._buffer.stim_write_timestamp)
+                stim_ceiling = target_ts if stopping else min(target_ts, self._buffer.stim_write_timestamp)
                 if stim_ceiling > self._stim_read_ts:
                     stim_from = max(self._stim_read_ts, buf_start)
                     stim_records = self._buffer.read_stims(stim_from, stim_ceiling)
@@ -319,11 +333,14 @@ class _RecordingProcessWorker:
             spike_records = self._buffer.read_spikes(from_ts, target_ts)
             if spike_records:
                 for rec in spike_records:
-                    row = self._h5_spikes.row
+                    row     = self._h5_spikes.row
+                    samples = rec.samples
+                    if not rec.samples_available:
+                        samples = self._load_spike_samples(rec)
                     # Buffer timestamps are already at 25kHz — just make relative
                     row["timestamp"] = rec.timestamp - self._recording_start_ts
                     row["channel"]   = rec.channel
-                    row["samples"]   = rec.samples
+                    row["samples"]   = samples
                     row.append()
                 self._h5_spikes.flush()
 
@@ -332,9 +349,9 @@ class _RecordingProcessWorker:
         # Use stim_write_timestamp as the ceiling so we never read a range
         # before the main process has finished writing stims for it.
         # When stopping, the main process has already written all stims, so
-        # include stims exactly on the stop boundary.
+        # read them through the exclusive stop boundary.
         if self._include_stims and self._h5_stims is not None:
-            stim_ceiling = (target_ts + 1) if stopping else min(target_ts, self._buffer.stim_write_timestamp)
+            stim_ceiling = target_ts if stopping else min(target_ts, self._buffer.stim_write_timestamp)
             if stim_ceiling > self._stim_read_ts:
                 stim_from = max(self._stim_read_ts, buf_start) if self._stim_read_ts < buf_start else self._stim_read_ts
                 stim_records = self._buffer.read_stims(stim_from, stim_ceiling)
@@ -370,7 +387,7 @@ class _RecordingProcessWorker:
         for event in events:
             if event.timestamp < self._recording_start_ts:
                 continue
-            if self._auto_stop_ts is not None and event.timestamp > self._auto_stop_ts:
+            if self._stop_timestamp is not None and event.timestamp >= self._stop_timestamp:
                 continue
             self._write_data_stream_event(event)
 
@@ -422,6 +439,8 @@ class _RecordingProcessWorker:
         stream_name = event.stream_name
         if not self._include_data_streams or stream_name in self._exclude_data_streams:
             return
+        if self._stop_timestamp is not None and event.timestamp >= self._stop_timestamp:
+            return
         state = self._data_streams.get(stream_name)
         if state is None:
             self._pending_data_stream_events.setdefault(stream_name, []).append(event)
@@ -442,6 +461,18 @@ class _RecordingProcessWorker:
             state.rows_since_flush = 0
 
     # ── H5 file management ──────────────────────────────────────────────
+
+    def _load_spike_samples(self, record: SpikeRecord) -> np.ndarray:
+        """Wait for and load one deferred spike waveform from raw frames."""
+        assert self._buffer is not None
+
+        _, samples = record._load_samples(
+            buffer             = self._buffer,
+            uV_per_sample_unit = float(
+                self._attributes.get("uV_per_sample_unit", DEFAULT_UV_PER_SAMPLE_UNIT)
+            ),
+        )
+        return samples
 
     def _open_file(self) -> None:
         from pathlib import Path
@@ -495,10 +526,101 @@ class _RecordingProcessWorker:
         for event in pending:
             self._write_data_stream_event(event)
 
+    @staticmethod
+    def _first_row_after_timestamp(table: tables.Table, max_timestamp: int) -> int | None:
+        """Return the first ordered table row whose timestamp exceeds the limit."""
+        n_rows            = int(table.nrows)
+        first_invalid_row = n_rows
+
+        while first_invalid_row > 0:
+            last_row = table.read(
+                start = first_invalid_row - 1,
+                stop  = first_invalid_row,
+                field = "timestamp",
+            )[0]
+            if int(last_row) <= max_timestamp:
+                break
+            first_invalid_row -= 1
+
+        if first_invalid_row == n_rows:
+            return None
+        return first_invalid_row
+
+    def _ensure_timestamp_table_within_boundary(
+        self,
+        table: tables.Table | None,
+        max_timestamp: int,
+    ) -> None:
+        """Ensure ordered event rows remain within the recording boundary."""
+        if table is None:
+            return
+
+        table.flush()
+        if table.nrows == 0:
+            return
+
+        n_rows = table.nrows
+        first_invalid_row = self._first_row_after_timestamp(table, max_timestamp)
+        if first_invalid_row is None:
+            return
+
+        table.remove_rows(start=first_invalid_row, stop=n_rows)
+        table.flush()
+
+    def _ensure_data_stream_within_boundary(
+        self,
+        state: DataStreamState,
+        max_timestamp: int,
+    ) -> None:
+        """Ensure a data-stream index and payload array remain within the recording boundary."""
+        state.index_table.flush()
+        state.data_array.flush()
+
+        n_rows = state.index_table.nrows
+        first_invalid_row = self._first_row_after_timestamp(state.index_table, max_timestamp)
+        if first_invalid_row is None:
+            return
+
+        state.index_table.remove_rows(start=first_invalid_row, stop=n_rows)
+        state.index_table.flush()
+
+        retained_data_end = 0
+        if state.index_table.nrows > 0:
+            last_row = state.index_table.read(
+                start=state.index_table.nrows - 1,
+                stop=state.index_table.nrows,
+            )[0]
+            retained_data_end = int(last_row["end_index"])
+
+        state.data_array.truncate(retained_data_end)
+        state.data_array.flush()
+        state.next_data_index  = retained_data_end
+        state.rows_since_flush = 0
+
+    def _ensure_output_within_boundary(self) -> None:
+        """Ensure persisted recording data remains within the authoritative boundary."""
+        if self._stop_timestamp is None:
+            return
+
+        stop_relative_ts = self._stop_timestamp - self._recording_start_ts
+        sample_limit     = max(0, stop_relative_ts)
+
+        if self._h5_samples is not None:
+            sample_count = min(self._h5_samples.nrows, sample_limit)
+            if sample_count < self._h5_samples.nrows:
+                self._h5_samples.truncate(sample_count)
+                self._h5_samples.flush()
+
+        event_max_timestamp = stop_relative_ts - 1
+        self._ensure_timestamp_table_within_boundary(self._h5_spikes, event_max_timestamp)
+        self._ensure_timestamp_table_within_boundary(self._h5_stims, event_max_timestamp)
+        for state in self._data_streams.values():
+            self._ensure_data_stream_within_boundary(state, event_max_timestamp)
+
     def _compute_auto_stop_attributes(self) -> None:
         """Compute stop attributes when the subprocess auto-stops without a StopCmd."""
-        # Buffer runs at 25kHz — _read_ts is already in external timestamp units
-        stop_ts_external = self._read_ts
+        assert self._stop_timestamp is not None, "Automatic stop requires an authoritative timestamp"
+        stop_ts_external = self._stop_timestamp
         fps              = self._attributes.get("frames_per_second", DEFAULT_FRAMES_PER_SECOND)
         elapsed_frames   = stop_ts_external - self._recording_start_ts
         elapsed_secs     = elapsed_frames / fps
@@ -520,11 +642,10 @@ class _RecordingProcessWorker:
         if self._h5_file is None:
             return
         try:
-            # If the subprocess auto-stopped (no StopCmd received), compute
-            # the duration and timing attributes from available data.
-            read_ts_external = self._read_ts
-            if self._attributes.get("duration_frames", 0) == 0 and read_ts_external > self._recording_start_ts:
+            if self._stop_timestamp is not None and not self._stop_command_received:
                 self._compute_auto_stop_attributes()
+
+            self._ensure_output_within_boundary()
 
             # Build indexes
             if self._h5_spikes is not None:

@@ -11,7 +11,7 @@ from cl import Stim, ChannelSet, StimDesign, BurstDesign, StimPlan
 
 from ..conftest import cleanup
 
-GROUNDED_CHANNELS = {0, 7, 56, 63}
+NON_STIMMABLE_CHANNELS = (0, 4, 7, 56, 63)
 
 def test_channel_set():
     bad_channel_sets = [
@@ -24,6 +24,10 @@ def test_channel_set():
     for bad_set in bad_channel_sets:
         with pytest.raises((ValueError, TypeError)):
             ChannelSet(*bad_set)
+
+    channel_set = ChannelSet(4)
+    assert list(channel_set) == [4]
+    assert list(channel_set | ChannelSet(1)) == [1, 4]
 
 def test_stim_design():
 
@@ -208,7 +212,7 @@ def test_stim_batch():
 
     def test():
         with cl.open() as neurons:
-            all_channels = set(range(neurons.get_channel_count())) - GROUNDED_CHANNELS
+            all_channels = set(range(neurons.get_channel_count())) - set(NON_STIMMABLE_CHANNELS)
 
             plan = neurons.create_stim_plan()
             plan.stim(cl.ChannelSet(*all_channels), cl.StimDesign(40, 0.05))
@@ -226,6 +230,58 @@ def test_stim_batch():
     cleanup()
     os.environ["CL_SDK_ACCELERATED_TIME"] = "1"
     test()
+
+
+def test_non_stimmable_stims_are_ignored():
+    os.environ["CL_SDK_ACCELERATED_TIME"] = "1"
+    with cl.open() as neurons:
+        neurons._elapsed_frames = 0
+        start_timestamp = neurons.timestamp()
+        stim_design = cl.StimDesign(40, 0.05)
+
+        for channel in NON_STIMMABLE_CHANNELS:
+            neurons.stim(channel, stim_design)
+
+        non_stimmable_set = cl.ChannelSet(*NON_STIMMABLE_CHANNELS)
+        neurons.stim(non_stimmable_set, stim_design)
+
+        stim_plan = neurons.create_stim_plan()
+        stim_plan.stim(non_stimmable_set, stim_design)
+        stim_plan.run()
+
+        analysis = neurons.read(10, start_timestamp, analysis=True)
+        assert analysis.stims == []
+
+
+def test_non_stimmable_channels_are_filtered_from_mixed_stim():
+    os.environ["CL_SDK_ACCELERATED_TIME"] = "1"
+    with cl.open() as neurons:
+        neurons._elapsed_frames = 0
+        start_timestamp = neurons.timestamp()
+        channel_set = cl.ChannelSet(1, *NON_STIMMABLE_CHANNELS)
+        neurons.stim(channel_set, cl.StimDesign(40, 0.05))
+
+        analysis = neurons.read(10, start_timestamp, analysis=True)
+        assert [stim.channel for stim in analysis.stims] == [1]
+        assert list(channel_set) == [0, 1, 4, 7, 56, 63]
+
+
+def test_non_stimmable_stims_validate_arguments():
+    os.environ["CL_SDK_ACCELERATED_TIME"] = "1"
+    with cl.open() as neurons:
+        with pytest.raises(ValueError, match="lead_time_us"):
+            neurons.stim(4, 0.05, lead_time_us=60)
+
+
+def test_interrupt_then_stim_ignores_non_stimmable_channels():
+    os.environ["CL_SDK_ACCELERATED_TIME"] = "1"
+    with cl.open() as neurons:
+        neurons._elapsed_frames = 0
+        start_timestamp = neurons.timestamp()
+        neurons.interrupt_then_stim(4, cl.StimDesign(40, 0.05))
+
+        analysis = neurons.read(10, start_timestamp, analysis=True)
+        assert analysis.stims == []
 
 def test_stim_bursts():
     """

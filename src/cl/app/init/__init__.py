@@ -21,17 +21,16 @@ The generated structure includes:
 - `presets/` - Directory for preset configurations (empty)
 
 Example:
-    Create a new application in `my-app/`:
-
-        ```shell
-        python -m cl.app.init my-app
-        cd my-app
-        # Edit files as needed...
-        # Package the application
-        python -m cl.app.pack
-        # Creates ../my-app.zip
-        # Upload the package to the device
-        ```
+    ```shell
+    # Create a new application in `my-app/`
+    python -m cl.app.init my-app
+    cd my-app
+    # Edit files as needed...
+    # Package the application
+    python -m cl.app.pack
+    # Creates ../my-app.zip
+    # Upload the package to the device
+    ```
 """
 
 __all__: list[str] = []  # Nothing to export

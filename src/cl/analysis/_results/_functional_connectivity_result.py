@@ -18,6 +18,12 @@ class AnalysisResultsFunctionalConnectivity(AnalysisResult):
     correlation_threshold: float
     """ Absolute correlation threshold in [0, 1] for constructing the FC graph. """
 
+    random_seed: int | None = None
+    """ Seed used for reproducible Louvain community detection. """
+
+    mode: str | None = None
+    """ Adjacency matrix mode used for this result. """
+
     adjacency_matrix: Array2DFloat
     """ Weighted adjacency matrix for the thresholded FC graph, shape (channel_count, channel_count). """
 
@@ -30,14 +36,14 @@ class AnalysisResultsFunctionalConnectivity(AnalysisResult):
     clustering_coefficient: float
     """ Average weighted clustering coefficient of the FC graph. """
 
-    graph_partition: dict
+    graph_partition: dict[int, int]
     """ Graph partition that maximises modularity, based on Louvain community. """
 
     modularity_index: float
-    """ Modularity of the partition found via greedy modularity maximisation. """
+    """ Modularity of the partition found by Louvain community detection. """
 
     max_betweenness_centrality: float
-    """ Maximum weighted betweenness centrality across all nodes. """
+    """ Maximum betweenness using positive-correlation edge distances across all nodes. """
 
     def plot(
         self,

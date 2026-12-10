@@ -1,23 +1,28 @@
 from __future__ import annotations
 
 import heapq
+import logging
 import os
 import time
 import warnings
 import atexit
 from collections import defaultdict, deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from queue import PriorityQueue
 from random import randint
-from threading import Event, Lock, RLock, Thread
+from threading import Event, Lock, RLock, Thread, get_ident
 from typing import TYPE_CHECKING, Any, ClassVar, overload, Literal
 
 import numpy as np
 from dotenv import load_dotenv
 from numpy import ndarray
 
-from . import _FRAME_TIME_US, BurstDesign, ChannelSet, Loop, Spike, Stim, StimDesign, StimPlan, _logger, DetectionResult
-from ._sim._data_buffer import DEFAULT_FRAMES_PER_SECOND, StimRecord
+from . import _FRAME_TIME_US, _LazySpikeSamples, BurstDesign, ChannelSet, Loop, Spike, Stim, StimDesign, StimPlan, _logger, DetectionResult
+from ._sim._data_buffer import (
+    DEFAULT_FRAMES_PER_SECOND,
+    SpikeRecord,
+    StimRecord,
+)
 from ._sim._data_producer import DataProducer
 from .sim._data_source import (
     DEFAULT_DURATION_FRAMES,
@@ -50,12 +55,12 @@ def _to_internal_ts(external_ts: int) -> int:
     """Convert external 25kHz timestamp to internal 50kHz timestamp."""
     return external_ts * _INTERNAL_RATE_MULTIPLIER
 
-_NON_STIMMABLE_CHANNELS = ChannelSet(0, 7, 56, 63)
+_NON_STIMMABLE_CHANNELS     = ChannelSet(0, 4, 7, 56, 63)
+_NON_STIMMABLE_CHANNEL_SET  = set(_NON_STIMMABLE_CHANNELS._tolist())
 
-_NOTICE_STEPS         = _MINIMUM_LEAD_TIME_US // _FRAME_TIME_US  # 4
-_CHANNEL_COMPLETE     = -1
-_GROUNDED_CHANNEL_SET = set(_NON_STIMMABLE_CHANNELS._tolist())
-_SYNC_ACTIVE          = -2
+_NOTICE_STEPS               = _MINIMUM_LEAD_TIME_US // _FRAME_TIME_US  # 4
+_CHANNEL_COMPLETE           = -1
+_SYNC_ACTIVE                = -2
 
 class Neurons:
     """
@@ -81,10 +86,12 @@ class Neurons:
       This can be overriden by setting `CL_SDK_REPLAY_START_OFFSET`, where a value of `0` indicates
       the first frame of the recording.
     """
+
     def __init__(self):
         _logger.debug("using Cortical Labs Mock API")
 
         self._stim_lock = RLock()
+        self._open_thread_id: int | None = None
 
         self._loop_deadline_ts    = None
         self._loop_tick_timestamp = None
@@ -211,8 +218,9 @@ class Neurons:
             self._use_websocket_server         = False
 
     def __enter__(self):
-        """ (Simulator only) Open a H5 recording and set required attributes. """
+        """ (Simulator only) Enter a neurons context, resetting the internal state of the shared instance. """
 
+        self._open_thread_id = get_ident()
         self._recordings.clear()
         self._in_loop = False
         self._data_streams.clear()
@@ -297,6 +305,7 @@ class Neurons:
 
         # Ensure producer is running first (WebSocket reads from shared buffer)
         self._ensure_producer_started()
+        assert self._replay_attrs is not None
 
         # Lazy import so we don't need to load websocket dependencies if not using websocket visualization
         from ._sim.visualisation._websocket_subprocess import WebSocketProcessManager
@@ -305,12 +314,13 @@ class Neurons:
         self._buffer_name_prefix = self._data_producer.buffer.get_name_prefix() if self._data_producer and self._data_producer.buffer else ""
 
         self._websocket_server = WebSocketProcessManager(
-            buffer_name       = self._buffer_name_prefix,
-            frames_per_second = self.get_frames_per_second(),
-            channel_count     = self.get_channel_count(),
-            port              = port,
-            host              = host,
-            app_html          = Neurons._app_html,
+            buffer_name        = self._buffer_name_prefix,
+            frames_per_second  = self.get_frames_per_second(),
+            channel_count      = self.get_channel_count(),
+            uV_per_sample_unit = float(self._replay_attrs["uV_per_sample_unit"]),
+            port               = port,
+            host               = host,
+            app_html           = Neurons._app_html,
         )
         self._websocket_server.start()
         _logger.info(f"Visualisation service started on {host}:{self._websocket_server.port}")
@@ -343,6 +353,16 @@ class Neurons:
         return neurons._websocket_server.port
 
     def __exit__(self, exception_type, exception_value, traceback):
+        if exception_type is not None:
+            # On error, interrupt any ongoing stimulation across all channels upon context exit.
+            # This can only be done if we have control of the device.
+            if self.has_control():
+                try:
+                    self.interrupt(~ChannelSet())
+                    logging.warning("Interrupted all stimulation due to uncaught exception")
+                except Exception:
+                    # Log the error, but don't raise it
+                    logging.exception("Failed to interrupt stimulation")
         self.close()
         return False
 
@@ -383,7 +403,10 @@ class Neurons:
 
         Constraints:
             - The minimum `lead_time_us` is `80`.
-            - `lead_time_us` must be evenly divisible by `40`.
+            - `lead_time_us` must be evenly divisible by `20`.
+
+        Grounded channels `0`, `7`, `56` and `63`, and the reference channel `4`, cannot be
+        stimulated and will be ignored if included in a `ChannelSet`.
 
         For example:
 
@@ -439,7 +462,10 @@ class Neurons:
 
         Constraints:
             - The minimum `lead_time_us` is `80`.
-            - `lead_time_us` must be evenly divisible by `40`.
+            - `lead_time_us` must be evenly divisible by `20`.
+
+        Grounded channels `0`, `7`, `56` and `63`, and the reference channel `4`, cannot be
+        stimulated and will be ignored if included in a `ChannelSet`.
 
         Args:
             channel_set:    A `ChannelSet` object with one or more channels, or a single channel to stimulate.
@@ -847,6 +873,15 @@ class Neurons:
         assert self._shared_buffer is not None
         return _to_internal_ts(self._shared_buffer.write_timestamp)
 
+    def _ensure_same_thread(self) -> None:
+        """Raise when a data operation runs outside the opening thread."""
+        if self._open_thread_id == get_ident():
+            return
+        raise RuntimeError(
+            "Multi-threaded use of a Neurons instance is unsupported. Call "
+            "neurons.read() and neurons.loop() from the opening thread only."
+        )
+
     def timestamp(self) -> int:
         """
         Get the current timestamp of the device.
@@ -856,11 +891,24 @@ class Neurons:
         assert self._shared_buffer is not None
         return self._shared_buffer.write_timestamp
 
+    def _recording_stop_timestamp(self) -> int:
+        """Return the logical timestamp for stopping a recording."""
+        if self._use_accelerated_time:
+            return _to_external_ts(self._read_timestamp)
+        return self.timestamp()
+
     def _stim_command_timestamp(self) -> int:
         """Return the causal timestamp for a user stim command."""
         if self._in_loop and self._loop_tick_timestamp is not None:
             return self._loop_tick_timestamp
         return self._internal_timestamp()
+
+    def _request_data_to_timestamp(self, to_timestamp: int) -> None:
+        """Publish the furthest timestamp requested by user-facing reads."""
+        assert self._shared_buffer is not None
+        requested_timestamp = self._shared_buffer.requested_timestamp
+        if to_timestamp > requested_timestamp:
+            self._shared_buffer.requested_timestamp = to_timestamp
 
     @overload
     def read(
@@ -911,6 +959,8 @@ class Neurons:
             Frames as an array with shape (frame_count, channel_count) if
             `analysis=False` or `DetectionResult` if `analysis=True`.
         """
+        self._ensure_same_thread()
+
         # Ensure producer is started (lazy initialization)
         self._ensure_producer_started()
 
@@ -938,10 +988,10 @@ class Neurons:
         if buf_from < (now - self._shared_buffer.buffer_duration_frames):
             raise Exception(f"Requested read from past timestamp (from={buf_from}, now={now}, buf={self._shared_buffer.buffer_duration_frames}, req={frame_count}) exceeds buffer capacity")
 
-        # For large reads in accelerated mode that might exceed buffer capacity,
-        # read in chunks to avoid buffer wrap around issues
+        # Consume retained data before waiting for future frames, then stream in
+        # chunks with enough headroom for the producer to advance between reads.
         max_chunk_size = self._shared_buffer.buffer_duration_frames // 2  # Read half buffer at a time
-        if self._use_accelerated_time and frame_count > max_chunk_size:
+        if frame_count > max_chunk_size or (buf_to > now and now - buf_from > max_chunk_size):
             read_frames = np.empty((frame_count, self._channel_count), dtype=np.int16)
             read_spikes = []
             read_stims  = []
@@ -950,17 +1000,20 @@ class Neurons:
             while chunks_read < frame_count:
                 chunk_size    = min(max_chunk_size, frame_count - chunks_read)
                 chunk_from_ts = buf_from + chunks_read
+                available     = self._shared_buffer.write_timestamp - chunk_from_ts
+                if available > 0:
+                    chunk_size = min(chunk_size, available)
                 chunk_to_ts   = chunk_from_ts + chunk_size
 
                 # Publish stims before advancing producer so source callbacks are causal.
-                self._publish_stims_to_buffer_until(_to_internal_ts(chunk_to_ts))
+                if self._use_accelerated_time:
+                    self._publish_stims_to_buffer_until(_to_internal_ts(chunk_to_ts))
                 # Tell producer to advance to this chunk's end
                 # In loop mode, already checked deadline above
-                self._shared_buffer.requested_timestamp = chunk_to_ts
+                self._request_data_to_timestamp(chunk_to_ts)
 
                 # Wait for chunk data
-                if not self._shared_buffer.wait_for_timestamp(chunk_to_ts, timeout_seconds=30.0):
-                    raise TimeoutError(f"Timeout waiting for timestamp {chunk_to_ts}")
+                self._shared_buffer.wait_for_timestamp(chunk_to_ts, timeout_seconds=None)
 
                 # Read chunk
                 try:
@@ -980,16 +1033,16 @@ class Neurons:
                 chunks_read += chunk_size
 
         else:
-            # Normal single read for small requests or real-time mode
-            # In accelerated mode, tell the producer to advance to the required timestamp
-            # In loop mode, deadline check was already done above
+            # Normal single read for small requests within the retention window
+            # Publish user demand before the wait so the real-time producer can
+            # coalesce source reads, and accelerated mode can advance to it.
             if self._use_accelerated_time:
                 self._publish_stims_to_buffer_until(_to_internal_ts(buf_to))
-                self._shared_buffer.requested_timestamp = buf_to
+            self._request_data_to_timestamp(buf_to)
 
-            # Wait for data to be available if reading into the future
-            if buf_to > now and not self._shared_buffer.wait_for_timestamp(buf_to, timeout_seconds=30.0):
-                raise TimeoutError(f"Timeout waiting for timestamp {buf_to}")
+            # Wait for data to be available if reading into the future.
+            if buf_to > now:
+                self._shared_buffer.wait_for_timestamp(buf_to, timeout_seconds=None)
 
             try:
                 read_frames = self._shared_buffer.read_frames(buf_from, frame_count)
@@ -1037,8 +1090,10 @@ class Neurons:
                 f"buf={self._shared_buffer.buffer_duration_frames}, req={frame_count}) exceeds buffer capacity"
             )
 
-        if buf_to > now and not self._shared_buffer.wait_for_timestamp(buf_to, timeout_seconds=30.0):
-            raise TimeoutError(f"Timeout waiting for timestamp {buf_to}")
+        # Wait for data to be available if reading into the future.
+        self._request_data_to_timestamp(buf_to)
+        if buf_to > now:
+            self._shared_buffer.wait_for_timestamp(buf_to, timeout_seconds=None)
 
         try:
             read_frames = self._shared_buffer.read_frames(buf_from, frame_count)
@@ -1202,9 +1257,8 @@ class Neurons:
 
     def close(self) -> None:
         """
-        Closes the connection to the CL1. If we have control, ensure stimulation is off,
-        then release control. This is called automatically when using the `with cl.open()`
-        context manager interface.
+        Closes the connection to the CL1. If we have control, then release control.
+        This is called automatically when using the `with cl.open()` context manager interface.
 
         @private -- hide from docs
         """
@@ -1217,6 +1271,8 @@ class Neurons:
         # Stop any recordings
         for recording in self._recordings:
             recording.stop()
+
+        self._open_thread_id = None
 
     #
     # Simulator specific functionality, do not use these in your applications.
@@ -1414,16 +1470,39 @@ class Neurons:
         if not spike_records:
             return []
 
-        read_spikes = [
-            Spike(
-                timestamp           = rec.timestamp,
-                channel             = rec.channel,
-                samples             = rec.samples,
-                channel_mean_sample = rec.channel_mean_sample,
-            )
-            for rec in spike_records
-        ]
+        read_spikes = [self._spike_from_record(record) for record in spike_records]
         return read_spikes
+
+    def _spike_from_record(self, record: SpikeRecord) -> Spike:
+        """Create a public spike from an eager or deferred waveform source."""
+        samples = (
+            record.samples
+            if record.samples_available
+            else self._make_spike_samples_loader(record)
+        )
+        return Spike(
+            timestamp           = record.timestamp,
+            channel             = record.channel,
+            channel_mean_sample = record.channel_mean_sample,
+            samples             = samples,
+        )
+
+    def _make_spike_samples_loader(self, record: SpikeRecord) -> _LazySpikeSamples:
+        """Create a source that waits for and reads one spike waveform."""
+        def load_samples() -> tuple[float, np.ndarray]:
+            return self._load_spike_samples(record)
+
+        return _LazySpikeSamples(load_samples)
+
+    def _load_spike_samples(self, record: SpikeRecord) -> tuple[float, np.ndarray]:
+        """Load and centre a spike waveform after its future frames are available."""
+        assert self._shared_buffer is not None
+        assert self._replay_attrs is not None
+        return record._load_samples(
+            buffer                    = self._shared_buffer,
+            uV_per_sample_unit        = self._replay_attrs["uV_per_sample_unit"],
+            request_data_to_timestamp = self._request_data_to_timestamp,
+        )
 
     def _stim_record_from_op(self, stim_op: _StimOp, ext_ts: int) -> StimRecord:
         phase_durations_us, phase_currents_uA, phase_count = stim_op.stim_design._get_padded()
@@ -1511,11 +1590,10 @@ class Neurons:
             # otherwise grow _stim_op_records / _interrupt_records for the entire
             # session. Each retained record holds a ChannelSet (a 64-element numpy
             # array), so unbounded growth leaks memory and steadily lengthens the
-            # main process's gen-2 GC pauses — the gradual slow-down seen over long
-            # sessions. Records older than the ring retention window can never be
-            # the target of a future interrupt-driven rebuild, so pruning them is
-            # safe. Cadenced to once per simulated second to keep per-tick cost
-            # negligible.
+            # main process's gen-2 GC pauses and slows down long sessions.
+            # Records older than the ring retention window can be pruned once
+            # their pulses and trailing intervals have completed.
+            # Cadenced to once per simulated second to keep per-tick cost negligible.
             if (
                 not self._rebuilding
                 and self._stim_op_records
@@ -1524,7 +1602,9 @@ class Neurons:
                 self._last_history_compact_ts = to_timestamp
                 self._compact_stim_history(prune_before)
 
-            entries = self._stim_queue.prune_and_get_range(prune_before, from_timestamp, to_timestamp)
+            entries = self._stim_queue.prune_and_get_range(
+                prune_before, from_timestamp, to_timestamp, keep_last_before=True
+            )
             if not entries:
                 # Still advance the stim write cursor so the recording process
                 # knows it's safe to read up to this point (no stims to write).
@@ -1545,6 +1625,11 @@ class Neurons:
                     continue
                 ext_ts = _to_external_ts(stim_op.timestamp)
                 read_stims.append(Stim(timestamp=ext_ts, channel=stim_op.channel))
+                if stim_op.record is not None:
+                    available = stim_op.record.available_from
+                    available[stim_op.channel] = max(
+                        available.get(stim_op.channel, self._start_timestamp), stim_op.end_timestamp
+                    )
                 if write_to_buffer and self._shared_buffer is not None:
                     # Only write stims we haven't written before (high-water mark)
                     if _ts >= self._stim_buffer_write_ts:
@@ -1635,15 +1720,9 @@ class Neurons:
         if isinstance(channel_set, int):
             if channel_set < 0 or channel_set >= ChannelSet._CHANNELS_TOTAL:
                 raise ValueError(f"Channel number {channel_set} is out of range")
-            if channel_set in _GROUNDED_CHANNEL_SET:
-                return
             unfiltered_channels = (channel_set,)
-            stimmable_channels  = (channel_set,)
         elif isinstance(channel_set, ChannelSet):
             unfiltered_channels = tuple(channel_set._tolist())
-            stimmable_channels  = tuple(ch for ch in unfiltered_channels if ch not in _GROUNDED_CHANNEL_SET)
-            if not stimmable_channels:
-                return
         else:
             raise ValueError(
                 f"channel_set must be "
@@ -1651,7 +1730,6 @@ class Neurons:
                 f"not {channel_set.__class__.__name__}"
                 )
 
-        channel_count             = len(stimmable_channels)
         unfiltered_channel_count  = len(unfiltered_channels)
         unfiltered_channel_set    = ChannelSet(*unfiltered_channels)
 
@@ -1694,33 +1772,42 @@ class Neurons:
                 f"+ duration {stim_design.duration_us}"
                 )
 
+        stimmable_channels = tuple(
+            ch for ch in unfiltered_channels if ch not in _NON_STIMMABLE_CHANNEL_SET
+            )
         stim_duration_us = stim_design.duration_us
         lead_time_frames = lead_time_us // self._frame_duration_us
 
         with self._stim_lock:
             # Record this operation for potential rebuild-on-interrupt.
-            # Store the original (unfiltered) channel_set so the rebuild can add
-            # sync opcodes for grounded channels, matching the reference simulator
-            # which adds syncs for ALL channels but only stim ops for stimmable ones.
+            # Store the original channel_set so rebuilds preserve the full implicit sync group.
+            record = None
             if not self._rebuilding:
                 if unfiltered_channel_count > 1:
                     self._stim_history_has_rebuild_ops = True
                     self._rebuild_affected_channels.update(unfiltered_channels)
-                self._stim_op_records.append(_StimOpRecord(
+                record = _StimOpRecord(
                     from_timestamp = from_timestamp,
                     channel_set    = unfiltered_channel_set,
                     stim_design    = stim_design,
                     burst_design   = burst_design,
                     lead_time_us   = lead_time_us,
-                ))
+                )
+                self._stim_op_records.append(record)
 
             burst_count, burst_interval_us = self._compute_burst_schedule(stim_duration_us, burst_design)
 
             # If channel_set has more than one channel, insert a sync() before the stims.
+            # Keep non-stimmable channels in the sync group to match the live API.
             # Use from_timestamp (the plan's timestamp) for the sync lower bound, rather than
             # the current wall-clock time.
-            if channel_count > 1:
-                self._sync_channels(from_timestamp, ChannelSet(*stimmable_channels), record=False)
+            if unfiltered_channel_count > 1:
+                self._sync_channels(from_timestamp, unfiltered_channel_set, record=False)
+                if record is not None:
+                    # Preserve the sync floor even for channels that cannot emit pulses.
+                    record.available_from.update({
+                        ch: int(self._stim_channel_available_from[ch]) for ch in unfiltered_channels
+                    })
 
             for stim_channel in stimmable_channels:
                 free_ts                  = self._stim_channel_available_from[stim_channel]
@@ -1746,6 +1833,7 @@ class Neurons:
                             channel       = stim_channel,
                             end_timestamp = next_available_ts,
                             stim_design   = stim_design,
+                            record        = record,
                         ),
                     ))
 
@@ -1762,19 +1850,18 @@ class Neurons:
         """
         Prune stim-op and interrupt records whose outputs have been consumed.
 
-        After each rebuild the stim queue reflects all operations to date, so
-        records whose from_timestamp is older than the ring-buffer retention
-        window are no longer needed for future rebuilds. Pruning bounds the
+        The settled stim queue reflects all operations to date. Commands older
+        than the ring-buffer retention window can be pruned once their pulses
+        and trailing intervals have completed. Pruning bounds the
         list lengths to ~(event_rate × window_seconds) regardless of how long
         the simulation runs, eliminating the O(N^2) rebuild-scan growth.
 
-        Saves the current channel-availability snapshot as a checkpoint so the
-        next rebuild can start from the post-prune state instead of _start_timestamp.
+        Saves only the pruned operations' contribution to channel availability
+        so retained operations can be replayed without applying their timing twice.
 
         Constraints:
         - Must only be called while holding _stim_lock.
-        - Must only be called immediately after _rebuild_stim_queue() completes,
-          so _stim_channel_available_from reflects the current rebuilt state.
+        - The queue must have been settled after any pending rebuild.
         - prune_before must be <= current simulation timestamp.
         """
         n_pruned = 0
@@ -1787,31 +1874,43 @@ class Neurons:
         if n_pruned == 0:
             return
 
-        # Save the post-rebuild availability as the new starting point for
-        # future rebuilds, but clamp each channel to prune_before. The retained
-        # records (from_timestamp >= prune_before) are re-simulated on top of
-        # this checkpoint by the next rebuild; if the checkpoint still carried
-        # their cumulative availability, those records would be applied twice and
-        # the inflated floor would drag a not-yet-published burst forward past
-        # the publish head, re-writing it as a "phantom" duplicate. Clamping to
-        # prune_before keeps only the pruned records' contribution: any retained
-        # op (and any interrupt at/after prune_before) re-establishes the correct
-        # availability during re-simulation, while present-time operations are
-        # unaffected because they always start after prune_before.
-        self._rebuild_checkpoint_avail = np.minimum(
-            self._stim_channel_available_from, prune_before
+        record_indices = {id(record): idx for idx, record in enumerate(self._stim_op_records)}
+        # A command can predate the retention window while its burst still runs
+        # inside it. Keep that command until its last pulse and trailing interval
+        # have completed, including any interval that crosses the pruning boundary.
+        for stim_list in self._stim_queue._channel_stims.values():
+            for entry in stim_list:
+                stim_op = entry.payload
+                if stim_op.end_timestamp > prune_before and stim_op.record is not None:
+                    n_pruned = min(n_pruned, record_indices.get(id(stim_op.record), n_pruned))
+
+        if n_pruned == 0:
+            return
+
+        checkpoint = (
+            self._rebuild_checkpoint_avail.copy()
+            if self._rebuild_checkpoint_avail is not None
+            else np.full((self._channel_count,), self._start_timestamp, dtype=int)
         )
+        for ch, stim_list in self._stim_queue._channel_stims.items():
+            for entry in stim_list:
+                stim_op = entry.payload
+                if stim_op.record is not None and record_indices.get(id(stim_op.record), n_pruned) < n_pruned:
+                    checkpoint[ch] = max(checkpoint[ch], stim_op.end_timestamp)
+        for record in self._stim_op_records[:n_pruned]:
+            for ch, timestamp in record.available_from.items():
+                checkpoint[ch] = max(checkpoint[ch], timestamp)
+        self._rebuild_checkpoint_avail = checkpoint
 
         del self._stim_op_records[:n_pruned]
 
-        # Drop interrupt records older than prune_before and re-index the rest.
-        # All retained records have from_timestamp >= prune_before and therefore
-        # stim_op_index >= n_pruned, so subtracting n_pruned gives a valid
-        # non-negative index into the pruned list.
+        # Keep the interrupts associated with retained operations, including
+        # commands older than the ring window that still have active intervals.
+        # Re-index them relative to the retained operation list.
         self._interrupt_records = [
             (ts, chs, max(0, idx - n_pruned))
             for ts, chs, idx in self._interrupt_records
-            if ts >= prune_before
+            if idx >= n_pruned
         ]
         _logger.debug(
             "_compact_stim_history: pruned %d ops, %d interrupt records remain",
@@ -1855,7 +1954,7 @@ class Neurons:
             )
 
         result_stims.sort(key=lambda item: (item[0], item[1], item[2]))
-        for stim_start_ts, channel, next_available_ts, stim_design in result_stims:
+        for stim_start_ts, channel, next_available_ts, stim_design, record in result_stims:
             self._stim_queue.put_sorted(
                 timestamp = stim_start_ts,
                 channel   = channel,
@@ -1864,6 +1963,7 @@ class Neurons:
                     channel       = channel,
                     end_timestamp = next_available_ts,
                     stim_design   = stim_design,
+                    record        = record,
                 ),
             )
             self._stim_channel_available_from[channel] = max(
@@ -2012,7 +2112,8 @@ class Neurons:
 
             if isinstance(record, _SyncOpRecord):
                 affected_in_sync = [ch for ch in channels if ch in affected_chs]
-                sync_op = _RebuildSync(len(affected_in_sync))
+                record.available_from.clear()
+                sync_op = _RebuildSync(len(affected_in_sync), record)
                 for ch in affected_in_sync:
                     channel_queues[ch].append(sync_op)
             else:
@@ -2051,17 +2152,17 @@ class Neurons:
         )
         burst_count = burst_design._burst_count
 
-        # Multi-channel stim → implicit sync for ALL affected channels (including
-        # grounded), matching the reference simulator which adds a sync
-        # to every channel but only adds stim ops to stimmable ones.
+        # Multi-channel stim: implicit sync for all affected channels, matching the live API.
         affected_in_op = [ch for ch in channels if ch in affected_chs]
         if len(channels) > 1 and affected_in_op:
             sync_op = _RebuildSync(len(affected_in_op))
             for ch in affected_in_op:
                 channel_queues[ch].append(sync_op)
 
-        # Stim ops only for stimmable (non-grounded) affected channels
-        stimmable_channels = [ch for ch in channels if ch not in _GROUNDED_CHANNEL_SET and ch in affected_chs]
+        # Stim ops only for stimmable affected channels
+        stimmable_channels = [
+            ch for ch in channels if ch not in _NON_STIMMABLE_CHANNEL_SET and ch in affected_chs
+            ]
         lead_delay_steps   = lead_time_frames - _NOTICE_STEPS
         burst_period_steps = int(burst_timestamps[1] - burst_timestamps[0])
         _notice = _RebuildStimNotice()  # reuse single instance
@@ -2076,6 +2177,7 @@ class Neurons:
                     stim_duration  = stim_duration_frames,
                     channel        = ch,
                     stim_design    = record.stim_design,
+                    record         = record,
                 ))
 
     def _run_rebuild_simulation(
@@ -2083,7 +2185,7 @@ class Neurons:
         channel_queues:    list[deque],
         interrupt_opcodes: list[_RebuildInterrupt],
         affected_chs:      set[int],
-    ) -> tuple[list[tuple[int, int, int, StimDesign]], list[int]]:
+    ) -> tuple[list[tuple[int, int, int, StimDesign, _StimOpRecord]], list[int]]:
         """
         Phase 2 of stim queue rebuild: event-driven simulation of per-channel
         opcode queues with shared sync barriers.
@@ -2114,7 +2216,7 @@ class Neurons:
         ch_int_to:      list[_RebuildInterrupt | None] = [None] * 64
         ch_active_sync: list[_RebuildSync      | None] = [None] * 64
 
-        result_stims: list[tuple[int, int, int, StimDesign]] = []
+        result_stims: list[tuple[int, int, int, StimDesign, _StimOpRecord]] = []
 
         # Build interrupt index: timestamp → list of (index, opcode)
         interrupt_at_ts: defaultdict[int, list[tuple[int, _RebuildInterrupt]]] = defaultdict(list)
@@ -2181,6 +2283,8 @@ class Neurons:
             if (sync := ch_active_sync[ch]) is not None:
                 if sync.channel_count > 0:
                     return _SYNC_ACTIVE, None
+                if sync.record is not None:
+                    sync.record.available_from[ch] = time_step
                 ch_active_sync[ch] = None
 
             if not queue:
@@ -2266,6 +2370,7 @@ class Neurons:
                         stim_op.channel,
                         time_step + stim_op.duration_steps,
                         stim_op.stim_design,
+                        stim_op.record,
                     ))
 
                 if new_nts == _SYNC_ACTIVE:
@@ -2315,17 +2420,19 @@ class Neurons:
             if not self._rebuilding and self._stim_op_records:
                 self._interrupt_records.append((from_timestamp, interrupt_channels, len(self._stim_op_records)))
 
+            # A pulse whose notice has already started cannot be interrupted.
+            # Keep it and its trailing interval, as the device does.
+            cancel_from = from_timestamp + _NOTICE_STEPS
             # Before removing stims, get the last kept stim's end timestamp for each channel
             for channel in interrupt_channels:
-                last_kept = self._stim_queue.get_last_entry_before(channel, from_timestamp)
+                last_kept = self._stim_queue.get_last_entry_before(channel, cancel_from)
                 if last_kept is not None:
                     _, stim_op = last_kept
                     self._stim_channel_available_from[channel] = stim_op.end_timestamp
                 else:
                     self._stim_channel_available_from[channel] = from_timestamp
 
-            # Remove stims at or after from_timestamp for the specified channels
-            self._stim_queue.interrupt_channels(interrupt_channels, from_timestamp, return_removed=False)
+            self._stim_queue.interrupt_channels(interrupt_channels, cancel_from, return_removed=False)
 
             # Defer the rebuild until the next read() so that all stim/sync
             # operations from the current plan are included.  This allows the
@@ -2369,6 +2476,7 @@ class Neurons:
                 self._stim_op_records.append(_SyncOpRecord(
                     from_timestamp = from_timestamp,
                     channel_set    = channel_set,
+                    available_from = {},
                 ))
             sync_channels  = channel_set._tolist()
 
@@ -2385,6 +2493,8 @@ class Neurons:
                 self._stim_channel_available_from[ch] = sync_timestamp
 
             self._stim_channel_available_from[sync_channels] = sync_timestamp
+            if record and not self._rebuilding:
+                self._stim_op_records[-1].available_from.update({ch: sync_timestamp for ch in sync_channels})
 
     def _start_heartbeat_thread(self) -> None:
         """
@@ -2449,7 +2559,11 @@ class Neurons:
         if self._shared_buffer is None:
             return
 
-        self._publish_stims_to_buffer_until(_to_internal_ts(self._shared_buffer.write_timestamp))
+        publish_timestamp = max(
+            self._shared_buffer.write_timestamp,        # Producer has written to shared buffer
+            self._shared_buffer.requested_timestamp,    # Blocking read requested by the user
+        )
+        self._publish_stims_to_buffer_until(_to_internal_ts(publish_timestamp))
 
     def _notify_stim_publisher(self) -> None:
         """Wake the heartbeat/publish thread after stim queue changes."""
@@ -2492,6 +2606,7 @@ class _StimOpRecord:
     stim_design:    StimDesign
     burst_design:   BurstDesign | None
     lead_time_us:   int
+    available_from: dict[int, int] = field(default_factory=dict)  # sync floors and committed pulse intervals per channel
 
 @dataclass(slots=True)
 class _SyncOpRecord:
@@ -2501,6 +2616,7 @@ class _SyncOpRecord:
     """
     from_timestamp: int
     channel_set:    ChannelSet
+    available_from: dict[int, int]
 
 # -- Rebuild mini-simulator opcodes -------------------------------------------
 # These lightweight opcode types mirror the reference simulator's opcode model
@@ -2518,6 +2634,7 @@ class _RebuildStim:
     stim_duration:  int
     channel:        int
     stim_design:    StimDesign
+    record:         _StimOpRecord
 
 @dataclass(slots=True)
 class _RebuildDelay:
@@ -2528,6 +2645,7 @@ class _RebuildDelay:
 class _RebuildSync:
     """Shared mutable sync barrier — same object referenced by all participating channels."""
     channel_count: int
+    record:        _SyncOpRecord | None = None
 
 @dataclass(slots=True)
 class _RebuildWaitUntil:
@@ -2543,7 +2661,7 @@ class _RebuildInterrupt:
 class _StimOp:
     """ (Simulator only) Object representing a Stim Operation used in Neurons._stim_queue. """
 
-    __slots__ = ("timestamp", "channel", "end_timestamp", "stim_design")
+    __slots__ = ("timestamp", "channel", "end_timestamp", "stim_design", "record")
 
     timestamp: int
     """ Timestamp the stim is scheduled for in internal 50kHz time. """
@@ -2561,11 +2679,22 @@ class _StimOp:
     stim_design: StimDesign
     """StimDesign used for this individual stim event."""
 
-    def __init__(self, timestamp: int, channel: int, end_timestamp: int, stim_design: StimDesign) -> None:
+    record: _StimOpRecord | None
+    """Originating command, retained so history pruning preserves pulse timing."""
+
+    def __init__(
+        self,
+        timestamp:     int,
+        channel:       int,
+        end_timestamp: int,
+        stim_design:   StimDesign,
+        record:        _StimOpRecord | None = None,
+    ) -> None:
         self.timestamp     = int(timestamp)
         self.channel       = int(channel)
         self.end_timestamp = end_timestamp
         self.stim_design   = stim_design
+        self.record        = record
 
     @property
     def stim(self) -> Stim:

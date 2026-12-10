@@ -64,3 +64,36 @@ def test_stim_rebuild_history_is_bounded() -> None:
     assert n_ints <= upper_bound, (
         f"_interrupt_records={n_ints} exceeded upper bound of {upper_bound}"
     )
+
+
+def test_pruned_mixed_stim_preserves_non_stimmable_sync_floor(monkeypatch) -> None:
+    monkeypatch.setenv("CL_SDK_ACCELERATED_TIME", "1")
+    with cl.open() as neurons:
+        neurons.stim(1, 1.0, cl.BurstDesign(3, 7))
+        sync_floor = int(neurons._stim_channel_available_from[1])
+        neurons.stim(cl.ChannelSet(0, 1), 1.0)
+        mixed_record = neurons._stim_op_records[-1]
+        neurons.stim(cl.ChannelSet(0, 2, 3), 1.0, cl.BurstDesign(100, 10))
+        long_record = neurons._stim_op_records[-1]
+
+        neurons.read(DEFAULT_BUFFER_SIZE_FRAMES + 30_000, 0)
+        now = neurons.timestamp() * 2
+        prune_before = now - DEFAULT_BUFFER_SIZE_FRAMES * 2
+        with neurons._stim_lock:
+            neurons._compact_stim_history(prune_before)
+
+        assert all(record is not mixed_record for record in neurons._stim_op_records)
+        assert any(record is long_record for record in neurons._stim_op_records)
+        assert neurons._rebuild_checkpoint_avail[0] == sync_floor
+        expected = [sync_floor + 4 + pulse * 5_000 for pulse in range(100)]
+        expected = [timestamp for timestamp in expected if timestamp >= now]
+        assert expected
+
+        # Interrupting one participant rebuilds the shared burst. The remaining
+        # channel must retain the phase inherited through grounded channel 0.
+        neurons.sync(cl.ChannelSet(2, 3))
+        neurons.interrupt(2)
+        assert neurons._rebuild_pending
+        neurons._read_stims(now, now + 1)
+        actual = [timestamp for timestamp, _ in neurons._stim_queue.iter_channel(3) if timestamp >= now]
+        assert actual == expected

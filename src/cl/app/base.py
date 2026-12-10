@@ -11,6 +11,10 @@ from .model import DurationSeconds, FrozenBaseModel
 # Base application configuration
 #
 
+# Maximum length of a configuration name. Limited to 250 (i.e. 255 - '.json') for filesystem
+# compatibility, as the name can also be used as a filename.
+MAX_CONFIG_NAME_LENGTH = 250
+
 class BaseApplicationConfig(FrozenBaseModel):
     """
     Base class for application configurations to inherit from.
@@ -27,14 +31,25 @@ class BaseApplicationConfig(FrozenBaseModel):
         title             = "Configuration Name",
         description       = "Name to identify the configuration.",
         min_length        = 1,
-        max_length        = 250,                       # Limit to 250 (i.e. 255 - '.json') for filesystem compatibility, as the name can also be used as filename
-        pattern           = r"^[\w-]+(?:\s[\w-]+)*$",  # Alphanumeric, underscores, hyphens and spaces only, while disallowing leading, trailing and consecutive spaces
-        json_schema_extra = {"format": "grid-break"},
+        max_length        = MAX_CONFIG_NAME_LENGTH,
+        pattern           = r"^[\w.\[\]-]+(?:\s[\w.\[\]-]+)*$", # Alphanumeric, underscores, hyphens, periods, square brackets and spaces only, while disallowing leading, trailing and consecutive spaces
+        json_schema_extra = {
+            "format": "grid-break",
+            # Override the config UI's cryptic default pattern error ("Value must match the pattern ^...$") with a
+            # human-readable explanation of the naming rules. Consumed by json-editor via schema.options.error_messages.
+            "options": {
+                "error_messages": {
+                    "en": {
+                        "error_pattern": "Name may only contain letters, numbers, spaces and the characters . _ - [ ], with no leading, trailing or consecutive spaces.",
+                    },
+                },
+            },
+        },
     )
     """
     A unique name to characterise this configuration. This is used to identify the configuration, and must not overlap with other
-    config names for the same application. Only alphanumeric characters, underscores, hyphens and spaces are allowed, while leading,
-    trailing and consecutive spaces are disallowed.
+    config names for the same application. Only alphanumeric characters, underscores, hyphens, periods, square brackets and spaces are
+    allowed, while leading, trailing and consecutive spaces are disallowed.
 
     Must be at least 1 character and at most 250 characters long.
     """

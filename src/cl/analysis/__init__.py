@@ -15,9 +15,8 @@ from cl import RecordingView
 recording_path = "path/to/recording.h5"
 
 with RecordingView(recording_path) as recording:
-    # To calculate a metric, replace "metric" with one of the implemented metrics
     # Each result object is a type of `AnalysisResult`
-    result = recording.analyse_metric()
+    result = recording.analyse_firing_stats(bin_size_sec=1.0)
 
     # To create a plot
     result.plot()
@@ -25,8 +24,9 @@ with RecordingView(recording_path) as recording:
     # To save a result
     result.save("path/to/result.json")
 
-# Load a previously saved result
-result = AnalysisResult.from_file("path/to/result.json")
+# Load a previously saved result using its concrete result type
+from cl.analysis import AnalysisResultFiringStats
+result = AnalysisResultFiringStats.from_file("path/to/result.json")
 ```
 
 For pure analysis workflows, starting of background services (such as for visualisations) can be disabled by setting the environment variable `CL_SDK_VISUALISATION=0` either at the top of the analysis script or in the `.env` file:
@@ -99,7 +99,7 @@ with RecordingView(recording_path) as recording:
 ```
 
 <p align="center">
-  <img src="images/spikes_stims.png" width="650">
+  <img src="/images/plot_spikes_stims.png" width="650">
 </p>
 <p align="center">
   <em>Figure: Detected spikes and delivered stimulations on sample recorded channels.</em>
@@ -126,7 +126,7 @@ The following result types expose a `.plot()` interface:
 Created with `AnalysisResultNetworkBursts.plot()`.
 
 <p align="center">
-  <img src="images/bursts.png" width="650">
+  <img src="/images/plot_bursts.png" width="650">
 </p>
 <p align="center">
   <em>Figure: Average network firing and detected network bursts.</em>
@@ -144,7 +144,7 @@ result.plot()
 Created with `AnalysisResultDctFeatures.plot()`.
 
 <p align="center">
-  <img src="images/image (6).png" width="650">
+  <img src="/images/plot_dct.png" width="650">
 </p>
 <p align="center">
   <em>Figure: Spatial DCT basis functions (k = 3) defined over the MEA layout.</em>
@@ -163,9 +163,9 @@ result.plot()
 Created with `AnalysisResultCriticality.plot_avalanche_sizes()`, `AnalysisResultCriticality.plot_avalanche_durations()`, and `AnalysisResultCriticality.plot_deviation_from_criticality_coefficient()`.
 
 <p align="center">
-  <img src="images/image (3).png" width="300">
-  <img src="images/image (4).png" width="300">
-  <img src="images/image (2).png" width="300">
+  <img src="/images/plot_criticality_duration_exponent.png" width="300">
+  <img src="/images/plot_criticality_size_exponent.png" width="300">
+  <img src="/images/plot_criticality_dcc.png" width="300">
 </p>
 <p align="center">
   <em>Figure: Neuronal avalanche size and duration distributions as well as the DCC estimation.</em>
@@ -174,7 +174,7 @@ Created with `AnalysisResultCriticality.plot_avalanche_sizes()`, `AnalysisResult
 Created with `AnalysisResultCriticality.plot_branching_ratio()`.
 
 <p align="center">
-  <img src="images/plot_branching_ratio.png" width="300">
+  <img src="/images/plot_branching_ratio.png" width="300">
 </p>
 <p align="center">
   <em>Figure: Branching ratio estimated.</em>
@@ -183,7 +183,7 @@ Created with `AnalysisResultCriticality.plot_branching_ratio()`.
 Created with `AnalysisResultCriticality.plot_avalanche_shape_collapse_analysis()`.
 
 <p align="center">
-  <img src="images/image (5).png" width="300">
+  <img src="/images/plot_avalanche_shape_collapse.png" width="300">
 </p>
 <p align="center">
   <em>Figure: Neuronal avalanche shape collapse metrics and scaled avalanche profiles.</em>
@@ -206,7 +206,7 @@ result.plot_avalanche_shape_collapse_analysis()
 Created with `AnalysisResultSpikeTriggeredHistogram.plot()`.
 
 <p align="center">
-  <img src="images/image.png" width="300">
+  <img src="/images/spike_triggered_histograms.png" width="300">
 </p>
 <p align="center">
   <em>Figure: Spike-triggered histogram results visualise selected population responses aligned to trigger spikes from selected high-activity channels.</em>
@@ -224,7 +224,7 @@ result.plot()
 Created with `AnalysisResultsFunctionalConnectivity.plot()`.
 
 <p align="center">
-  <img src="images/functional_connectivity.png" width="300">
+  <img src="/images/plot_functional_connectivity.png" width="300">
 </p>
 <p align="center">
   <em>Figure: Functional connectivity results support visualisation of derived graph representations, where edge weights encode pairwise correlation strengths and node colours indicate membership in detected Louvain communities.

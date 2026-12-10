@@ -14,10 +14,10 @@ cd "$(dirname "$0")"
 PYTHON=${PYTHON:-python3.12}
 
 # if python is not executable, print an error and exit
-if ! command -v $PYTHON &> /dev/null
+if ! command -v "$PYTHON" &> /dev/null
 then
     >&2 echo "Python executable '$PYTHON' not found. Please set the PYTHON environment variable to a suitable Python executable."
     exit 1
 fi
 
-$PYTHON --version
+"$PYTHON" --version

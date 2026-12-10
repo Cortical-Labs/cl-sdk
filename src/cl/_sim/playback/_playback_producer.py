@@ -15,24 +15,16 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-import numpy as np
 
 from .._base_producer import BaseProducer, BaseProducerWorker
-from .._data_buffer import (
-    DataStreamEventRecord,
-    SpikeRecord,
-    StimRecord,
-)
+from .._recording_reader import RecordingReader, validate_recording_rate
 from .._subprocess import PopenProcess
 
-if TYPE_CHECKING:
-    import tables
+# Playback ticks can be much slower than the actual frame rate of the recording,
+# allowing the producer to batch frames and reduce CPU/disk usage.
+DEFAULT_PLAYBACK_TICK_RATE_HZ = 100
 
 _logger = logging.getLogger("cl.playback.producer")
-
-DEFAULT_TICK_RATE_HZ = 5000  # 5kHz producer rate (5 frames/tick at 25kHz)
 
 def _producer_main(
     replay_file_path : str,
@@ -75,6 +67,7 @@ class PlaybackProducerWorker(BaseProducerWorker):
         tick_rate_hz     : int,
         name_prefix      : str,
     ):
+        validate_recording_rate(frames_per_second)
         super().__init__(
             channel_count     = channel_count,
             frames_per_second = frames_per_second,
@@ -88,125 +81,77 @@ class PlaybackProducerWorker(BaseProducerWorker):
         # Playback state
         self._paused             = True  # Start paused
         self._speed              = 1.0   # Playback speed multiplier
+        self._fractional_frames  = 0.0
         self._last_seek_sequence = 0
 
-        # Replay file handle and data references (opened in run())
-        from cl.util import RecordingView
-        self._recording_view     : RecordingView | None = None
-        self._replay_file        : tables.File   | None = None
-        self._replay_stims                              = None
-        self._replay_data_streams                       = None
-
-        # Pre-loaded timestamp arrays for efficient binary search
-        self._spike_timestamps  : np.ndarray | None     = None
-        self._stim_timestamps   : np.ndarray | None     = None
-        self._datastream_indices: dict[str, np.ndarray] = {}
+        self._frames_per_tick = frames_per_second / tick_rate_hz
+        self._reader          = RecordingReader(replay_file_path, include_events=True)
 
     def run(self) -> None:
-        """Main playback producer loop with pause/seek support."""
-        # Use base class utilities for setup
+        """Produce cached 10 ms batches at frame-rate-derived playback speed."""
         BaseProducerWorker.set_process_priority()
-        self.attach_buffer()
-        self._open_replay_file()
-        self._load_spike_timestamps()
+        try:
+            self.attach_buffer()
+            self._reader.open()
+            metadata = self._reader.metadata
+            assert metadata is not None and self._buffer is not None
+            if (metadata.channel_count, metadata.start_timestamp, metadata.duration_frames) != (
+                self._channel_count, self._start_timestamp, self._duration_frames
+            ):
+                raise ValueError("Recording metadata changed before playback started")
+            BaseProducerWorker.disable_gc()
+            self._running = True
+            self._buffer.playback_end_timestamp = self._start_timestamp + self._duration_frames
+            self._buffer.pause_flag = True
+            self._buffer.playback_speed = self._speed
+            self._buffer.producer_ready = True
+            start_wall_ns = time.perf_counter_ns()
+            tick_count = 0
 
-        # Load additional playback-specific data
-        self._load_stims_and_datastreams()
-        self._load_stim_timestamps()
-        self._load_datastream_indices()
-
-        # Disable GC
-        BaseProducerWorker.disable_gc()
-
-        self._running = True
-
-        _logger.info(
-            "Playback producer started: %d frames/tick, duration=%d frames, paused=%s",
-            self._frames_per_tick, self._duration_frames, self._paused
-        )
-
-        # Signal readiness
-        assert self._buffer is not None
-        self._buffer.producer_ready  = True
-        self._buffer.pause_flag      = True  # Start paused
-        self._buffer.playback_speed  = self._speed
-        start_wall_ns                = time.perf_counter_ns()
-        tick_count                   = 0
-
-        while self._running:
-            # Process commands first
-            self._process_commands()
-
-            # Check for shutdown flag
-            if self._buffer.shutdown_flag:
-                _logger.info("Producer received shutdown signal")
-                break
-
-            # If paused, sleep and continue
-            if self._paused:
-                time.sleep(0.01)  # 10ms pause check interval
-                # Reset timing when unpaused
-                start_wall_ns = time.perf_counter_ns()
-                tick_count    = 0
-                continue
-
-            # Calculate timestamp range for this tick
-            from_ts = self._current_timestamp
-            scaled_frames = max(1, int(self._frames_per_tick * self._speed))
-            to_ts   = from_ts + scaled_frames
-
-            # Clamp to recording bounds
-            end_timestamp = self._start_timestamp + self._duration_frames
-            if to_ts > end_timestamp:
-                to_ts = end_timestamp
-                if from_ts >= end_timestamp:
-                    # Recording complete - pause at end
-                    self._paused = True
-                    self._buffer.pause_flag = True
-                    _logger.info("Reached end of recording, pausing")
+            while self._running:
+                self._process_commands()
+                if not self._running:
+                    break
+                if self._paused:
+                    time.sleep(0.01)
+                    start_wall_ns = time.perf_counter_ns()
+                    tick_count = 0
                     continue
 
-            # Read frames from replay file
-            frame_count = to_ts - from_ts
-            frames = self._read_frames(from_ts, frame_count)
+                from_ts = self._current_timestamp
+                end_timestamp = self._start_timestamp + self._duration_frames
+                if from_ts >= end_timestamp:
+                    self._paused = True
+                    self._buffer.pause_flag = True
+                    continue
 
-            # Read spikes (using helper with timestamp offset)
-            relative_from = from_ts - self._start_timestamp
-            relative_to   = to_ts - self._start_timestamp
-            spikes        = self._read_spikes_in_range(
-                from_timestamp   = relative_from,
-                to_timestamp     = relative_to,
-                timestamp_offset = self._start_timestamp,
-            )
+                count = min(self._frames_for_tick(), end_timestamp - from_ts)
+                tick_count += 1
+                # Commit only frames whose playback time has elapsed; batching does not speed up the clock.
+                self.sleep_until_next_tick(start_wall_ns, tick_count)
+                if count == 0:
+                    continue
+                to_ts = from_ts + count
+                relative_from = from_ts - self._start_timestamp
+                relative_to = to_ts - self._start_timestamp
+                event_end = relative_to + (1 if to_ts == end_timestamp else 0)
+                frames = self._reader.read_frames(relative_from, count)
+                self.write_spikes_to_buffer(self._reader.read_spikes(relative_from, relative_to, self._start_timestamp))
+                self.write_stims_to_buffer(self._reader.read_stims(relative_from, event_end, self._start_timestamp))
+                for event in self._reader.read_streams(relative_from, event_end, self._start_timestamp):
+                    self._buffer.write_datastream_event(event)
+                self._buffer.stim_write_timestamp = self._start_timestamp + event_end
+                self._buffer.write_frames_validated(frames, from_ts)
+                self._current_timestamp = to_ts
+        finally:
+            self.cleanup()
 
-            # Read stims from replay file
-            stims = self._read_stims(from_ts, to_ts)
-
-            # Read datastream events from replay file
-            datastream_events = self._read_datastream_events(from_ts, to_ts)
-
-            # Write to shared buffer
-            # Spikes, stims, and datastream events are written before frames so that
-            # write_timestamp only advances after all associated data for this tick
-            # is committed. This ensures wait_for_timestamp() returns only when all
-            # data is visible.
-            self.write_spikes_to_buffer(spikes)
-            self.write_stims_to_buffer(stims)
-            for ds_event in datastream_events:
-                self._buffer.write_datastream_event(ds_event)
-            self._buffer.stim_write_timestamp = to_ts
-            self._buffer.write_frames(frames, from_ts)
-
-            # Explicit cleanup with GC disabled
-            del frames, spikes, stims, datastream_events
-
-            # Sleep until next tick (then advance timestamp)
-            self.sleep_until_next_tick(start_wall_ns, tick_count)
-            self._current_timestamp = to_ts
-            tick_count += 1
-
-        # Cleanup using base class utility
-        self.cleanup()
+    def _frames_for_tick(self) -> int:
+        """Return the number of recording frames due while preserving fractional progress."""
+        frames_due = self._frames_per_tick * self._speed + self._fractional_frames
+        frame_count = int(frames_due)
+        self._fractional_frames = frames_due - frame_count
+        return frame_count
 
     def _process_commands(self) -> None:
         """Handle playback controls published through shared memory."""
@@ -238,223 +183,17 @@ class PlaybackProducerWorker(BaseProducerWorker):
 
         _logger.info("Seeking to timestamp %d (from %d)", target_timestamp, self._current_timestamp)
         self._current_timestamp = target_timestamp
+        self._fractional_frames = 0.0
 
         # Reset the buffer state for the new position
         # This clears all ring buffer indices so new data can be written from the seek position
         if self._buffer:
             self._buffer.reset_to_timestamp(target_timestamp)
-
-    def _open_replay_file(self) -> None:
-        """Open the replay H5 file and set up samples/spikes references."""
-        from cl.util import RecordingView
-        self._recording_view = RecordingView(self._replay_file_path)
-        self._replay_file    = self._recording_view.file
-
-    def _load_spike_timestamps(self) -> None:
-        """Load spike timestamps into memory for efficient binary search."""
-        if self._recording_view is None or self._recording_view.spikes is None:
-            self._spike_timestamps = np.array([], dtype=np.int64)
-            return
-
-        spikes = self._recording_view.spikes
-        try:
-            # Vectorized column read - much faster for PyTables Tables
-            self._spike_timestamps = spikes.col('timestamp').astype(np.int64)
-        except (AttributeError, KeyError):
-            # Fallback for non-Table node types
-            spike_count = len(spikes)
-            self._spike_timestamps = np.zeros(spike_count, dtype=np.int64)
-            for i in range(spike_count):
-                self._spike_timestamps[i] = int(spikes[i]["timestamp"])
-
-    def _read_spikes_in_range(
-        self,
-        from_timestamp  : int,
-        to_timestamp    : int,
-        timestamp_offset: int = 0,
-    ) -> list[SpikeRecord]:
-        """Read spikes from the replay file within a timestamp range."""
-        if (
-            self._recording_view is None or
-            self._recording_view.spikes is None or
-            self._spike_timestamps is None or
-            len(self._spike_timestamps) == 0
-        ):
-            return []
-
-        left_idx  = np.searchsorted(self._spike_timestamps, from_timestamp, side="left")
-        right_idx = np.searchsorted(self._spike_timestamps, to_timestamp,   side="left")
-
-        result = []
-        for i in range(left_idx, right_idx):
-            spike = self._recording_view.spikes[i]
-            result.append(SpikeRecord(
-                timestamp           = int(spike["timestamp"]) + timestamp_offset,
-                channel             = int(spike["channel"]),
-                channel_mean_sample = 0.0,  # Not typically stored in recording
-                samples             = np.array(spike["samples"], dtype=np.float32)
-            ))
-
-        return result
+            self._buffer.playback_applied_seek_sequence = self._last_seek_sequence
 
     def cleanup(self) -> None:
-        if self._recording_view is not None:
-            self._recording_view.close()
-            self._recording_view = None
-        self._replay_file = None  # Already closed by recording_view.close() above
+        self._reader.close()
         super().cleanup()
-
-    def _load_stims_and_datastreams(self) -> None:
-        """Load stim and datastream references from the replay file."""
-        # _open_replay_file already set _replay_file
-        assert self._replay_file is not None
-
-        # Get stims (optional)
-        self._replay_stims = (
-            self._replay_file.root.stims
-            if hasattr(self._replay_file.root, 'stims')
-            else None
-        )
-
-        # Get data streams (optional)
-        self._replay_data_streams = (
-            self._replay_file.root.data_stream
-            if hasattr(self._replay_file.root, 'data_stream')
-            else None
-        )
-
-    def _load_stim_timestamps(self) -> None:
-        """Load stim timestamps into memory for efficient binary search."""
-        if self._replay_stims is None:
-            self._stim_timestamps = np.array([], dtype=np.int64)
-            return
-
-        try:
-            # Vectorized column read - much faster for PyTables Tables
-            self._stim_timestamps = self._replay_stims.col('timestamp').astype(np.int64)
-        except (AttributeError, KeyError):
-            stim_count = len(self._replay_stims)
-            self._stim_timestamps = np.zeros(stim_count, dtype=np.int64)
-            for i in range(stim_count):
-                self._stim_timestamps[i] = int(self._replay_stims[i]["timestamp"])
-
-    def _load_datastream_indices(self) -> None:
-        """Load datastream timestamp indices for efficient searching."""
-        self._datastream_indices: dict[str, np.ndarray] = {}
-
-        if self._replay_data_streams is None:
-            return
-
-        # Access _v_children is the PyTables way to iterate child groups
-        for ds_name in self._replay_data_streams._v_children:
-            ds_group = self._replay_data_streams[ds_name]
-            if hasattr(ds_group, 'index'):
-                index_table = ds_group.index
-                try:
-                    # Vectorized column read - much faster for PyTables Tables
-                    timestamps = index_table.col('timestamp').astype(np.int64)
-                except (AttributeError, KeyError):
-                    timestamps = np.zeros(len(index_table), dtype=np.int64)
-                    for i, row in enumerate(index_table):
-                        timestamps[i] = int(row["timestamp"])
-                self._datastream_indices[ds_name] = timestamps
-
-    def _read_frames(self, from_timestamp: int, frame_count: int) -> np.ndarray:
-        """Read frames from the replay file."""
-        if self._recording_view is None or self._recording_view.samples is None:
-            return np.zeros((frame_count, self._channel_count), dtype=np.int16)
-
-        # Convert timestamp to file index (timestamps are relative to start)
-        relative_ts = from_timestamp - self._start_timestamp
-        start_idx   = relative_ts
-        end_idx     = start_idx + frame_count
-
-        # Clamp to file bounds
-        start_idx = max(0, min(start_idx, self._duration_frames))
-        end_idx   = max(0, min(end_idx, self._duration_frames))
-
-        if start_idx >= end_idx:
-            return np.zeros((frame_count, self._channel_count), dtype=np.int16)
-
-        return np.array(self._recording_view.samples[start_idx:end_idx], dtype=np.int16)
-
-    def _read_stims(self, from_timestamp: int, to_timestamp: int) -> list[StimRecord]:
-        """Read stims from the replay file for the given timestamp range."""
-        if self._replay_stims is None or self._stim_timestamps is None or len(self._stim_timestamps) == 0:
-            return []
-
-        # Timestamps in file are relative to recording start
-        relative_from = from_timestamp - self._start_timestamp
-        relative_to   = to_timestamp - self._start_timestamp
-
-        # Binary search for range
-        left_idx  = np.searchsorted(self._stim_timestamps, relative_from, side="left")
-        right_idx = np.searchsorted(self._stim_timestamps, relative_to, side="left")
-
-        result = []
-        for i in range(left_idx, right_idx):
-            stim = self._replay_stims[i]
-            # Convert relative timestamp back to absolute
-            absolute_ts = int(stim["timestamp"]) + self._start_timestamp
-            result.append(StimRecord(
-                timestamp          = absolute_ts,
-                intended_timestamp = absolute_ts,          # For playback, intended timestamp is always the same as actual
-                channel            = int(stim["channel"])
-            ))
-
-        return result
-
-    def _read_datastream_events(
-        self,
-        from_timestamp: int,
-        to_timestamp  : int
-    ) -> list[DataStreamEventRecord]:
-        """Read datastream events from the replay file for the given timestamp range."""
-        if self._replay_data_streams is None:
-            return []
-
-        # Timestamps in file are relative to recording start
-        relative_from = from_timestamp - self._start_timestamp
-        relative_to   = to_timestamp - self._start_timestamp
-
-        result = []
-
-        for ds_name, timestamps in self._datastream_indices.items():
-            if len(timestamps) == 0:
-                continue
-
-            # Binary search for range
-            left_idx  = np.searchsorted(timestamps, relative_from, side="left")
-            right_idx = np.searchsorted(timestamps, relative_to, side="left")
-
-            if left_idx >= right_idx:
-                continue
-
-            ds_group = self._replay_data_streams[ds_name]
-            index_table = ds_group.index
-            data_array  = ds_group.data
-
-            for i in range(left_idx, right_idx):
-                row = index_table[i]
-                # Convert relative timestamp back to absolute
-                absolute_ts = int(row["timestamp"]) + self._start_timestamp
-
-                # Read data from heap
-                start_idx = int(row["start_index"])
-                end_idx   = int(row["end_index"])
-                data = bytes(data_array[start_idx:end_idx])
-
-                result.append(DataStreamEventRecord(
-                    timestamp   = absolute_ts,
-                    stream_name = ds_name,
-                    data        = data
-                ))
-
-        # Sort by timestamp (since we're merging from multiple streams)
-        result.sort(key=lambda x: x.timestamp)
-
-        return result
-
 
 class PlaybackProducer(BaseProducer):
     """
@@ -478,8 +217,9 @@ class PlaybackProducer(BaseProducer):
         frames_per_second: int,
         duration_frames  : int,
         start_timestamp  : int,
-        tick_rate_hz     : int = DEFAULT_TICK_RATE_HZ,
+        tick_rate_hz     : int = DEFAULT_PLAYBACK_TICK_RATE_HZ,
     ):
+        validate_recording_rate(frames_per_second)
         super().__init__(
             channel_count     = channel_count,
             frames_per_second = frames_per_second,
@@ -505,10 +245,6 @@ class PlaybackProducer(BaseProducer):
                 "name_prefix"      : self._name_prefix,
             },
         )
-
-    def set_paused(self, paused: bool) -> None:
-        """Set the pause state (override to send command to subprocess)."""
-        super().set_paused(paused)
 
     def seek_to(self, timestamp: int) -> None:
         """Seek to the specified timestamp."""

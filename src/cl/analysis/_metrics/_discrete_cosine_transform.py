@@ -24,6 +24,12 @@ def _analyse_dct_features(
 
     assert mea_height * mea_width == channel_count, \
         f"MEA layout of ({mea_height} x {mea_width}) does not match channel count of {channel_count}"
+    if (
+        not isinstance(k, int)
+        or k < 1
+        or k > min(mea_height, mea_width)
+        ):
+        raise ValueError(f"k must be an integer in [1, {min(mea_height, mea_width)}]")
 
     # Count total spikes in each channel then convert this to common spatial layout
     spike_counts_per_channel    = np.array([len(spike_frames_by_channel[channel]) for channel in range(channel_count)])

@@ -14,15 +14,19 @@ import contextlib
 import logging
 import struct
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from threading import Lock
-from typing import ClassVar, Final, Self
+from typing import TYPE_CHECKING, ClassVar, Final, Self
 from uuid import uuid4
 
 import numpy as np
 from numpy import ndarray
+
+if TYPE_CHECKING:
+    from ._subprocess import PopenProcess
 
 # Buffer sizing
 DEFAULT_BUFFER_SIZE_FRAMES      = 131_072  # ~5.24 seconds at 25kHz buffer rate, power of 2
@@ -51,7 +55,7 @@ SPIKE_SAMPLES_TOTAL  = SPIKE_SAMPLES_BEFORE + 1 + SPIKE_SAMPLES_AFTER  # 75
 # Shared memory name template - actual names are instance-specific
 SHM_NAME_TEMPLATE           = "cl_sdk_{prefix}_{{segment}}"
 UINT32_MODULUS              = 2**32
-ACCELERATED_WAIT_SPIN_POLLS = 64
+SPIN_COUNT_PER_POLL         = 64
 SEQLOCK_SPIN_POLLS          = 64
 SEQLOCK_YIELD_POLLS         = 512
 SEQLOCK_SLEEP_SECONDS       = 1 / DEFAULT_FRAMES_PER_SECOND  # 40us, one 25kHz frame
@@ -162,7 +166,7 @@ class BufferHeader(_BinaryStructMixin):
 
         ABI prefix
         0       8     magic (0x434C53444B415049 = "CLSDKAPI")
-        8       4     version (6)
+        8       4     version (7)
         12      4     sequence_number (increments on each header update, for detecting torn reads)
         16      4     channel_count
         20      4     frames_per_second
@@ -197,118 +201,129 @@ class BufferHeader(_BinaryStructMixin):
         132     4     playback_seek_sequence (increments on each seek request)
         136     4     stim_update_sequence (odd while stim ring is being written)
         140     4     datastream_update_sequence (odd while datastream index/heap is being written)
-        144     (end)
+        144     8     playback_end_timestamp (0 for normal SDK operation)
+        152     4     playback_applied_seek_sequence (producer acknowledgement)
+        160     (end, including 4 padding bytes)
     """
     MAGIC  : ClassVar[Final] = 0x434C53444B415049  # "CLSDKAPI" in ASCII
-    VERSION: ClassVar[Final] = 6
+    VERSION: ClassVar[Final] = 7
 
     _LAYOUT: ClassVar = _BinaryLayout(
-        ("magic",                        "Q"),
-        ("version",                      "I"),
-        ("sequence_number",              "I"),
-        ("channel_count",                "I"),
-        ("frames_per_second",            "I"),
-        ("buffer_duration_frames",       "I"),
-        ("pause_flag",                   "B"),
-        ("shutdown_flag",                "B"),
-        ("producer_ready",               "B"),
-        ("playback_speed_q",             "B"),
-        ("start_timestamp",              "q"),
-        ("write_timestamp",              "q"),
-        ("requested_timestamp",          "q"),
-        ("main_process_heartbeat_ns",    "q"),
-        ("stim_write_timestamp",         "q"),
-        ("playback_seek_timestamp",      "q"),
-        ("write_index",                  "I"),
-        ("spike_write_index",            "I"),
-        ("spike_count",                  "I"),
-        ("stim_write_index",             "I"),
-        ("stim_count",                   "I"),
-        ("max_spikes",                   "I"),
-        ("max_stims",                    "I"),
-        ("datastream_write_index",       "I"),
-        ("datastream_count",             "I"),
-        ("max_datastream_events",        "I"),
-        ("datastream_heap_size",         "I"),
-        ("datastream_heap_write_offset", "I"),
-        ("datastream_heap_generation",   "I"),
-        ("playback_seek_sequence",       "I"),
-        ("stim_update_sequence",         "I"),
-        ("datastream_update_sequence",   "I"),
+        ("magic",                          "Q"),
+        ("version",                        "I"),
+        ("sequence_number",                "I"),
+        ("channel_count",                  "I"),
+        ("frames_per_second",              "I"),
+        ("buffer_duration_frames",         "I"),
+        ("pause_flag",                     "B"),
+        ("shutdown_flag",                  "B"),
+        ("producer_ready",                 "B"),
+        ("playback_speed_q",               "B"),
+        ("start_timestamp",                "q"),
+        ("write_timestamp",                "q"),
+        ("requested_timestamp",            "q"),
+        ("main_process_heartbeat_ns",      "q"),
+        ("stim_write_timestamp",           "q"),
+        ("playback_seek_timestamp",        "q"),
+        ("write_index",                    "I"),
+        ("spike_write_index",              "I"),
+        ("spike_count",                    "I"),
+        ("stim_write_index",               "I"),
+        ("stim_count",                     "I"),
+        ("max_spikes",                     "I"),
+        ("max_stims",                      "I"),
+        ("datastream_write_index",         "I"),
+        ("datastream_count",               "I"),
+        ("max_datastream_events",          "I"),
+        ("datastream_heap_size",           "I"),
+        ("datastream_heap_write_offset",   "I"),
+        ("datastream_heap_generation",     "I"),
+        ("playback_seek_sequence",         "I"),
+        ("stim_update_sequence",           "I"),
+        ("datastream_update_sequence",     "I"),
+        ("playback_end_timestamp",         "q"),
+        ("playback_applied_seek_sequence", "I"),
+        (None,                             "4x"),
     )
     FORMAT: ClassVar[Final] = _LAYOUT.format
     SIZE  : ClassVar[Final] = _LAYOUT.size
 
-    MAGIC_OFFSET                     : ClassVar[Final] = _LAYOUT.offset("magic")
-    VERSION_OFFSET                   : ClassVar[Final] = _LAYOUT.offset("version")
-    SEQUENCE_NUMBER_OFFSET           : ClassVar[Final] = _LAYOUT.offset("sequence_number")
-    CHANNEL_COUNT_OFFSET             : ClassVar[Final] = _LAYOUT.offset("channel_count")
-    FRAMES_PER_SECOND_OFFSET         : ClassVar[Final] = _LAYOUT.offset("frames_per_second")
-    BUFFER_DURATION_FRAMES_OFFSET    : ClassVar[Final] = _LAYOUT.offset("buffer_duration_frames")
-    PAUSE_FLAG_OFFSET                : ClassVar[Final] = _LAYOUT.offset("pause_flag")
-    SHUTDOWN_FLAG_OFFSET             : ClassVar[Final] = _LAYOUT.offset("shutdown_flag")
-    PRODUCER_READY_OFFSET            : ClassVar[Final] = _LAYOUT.offset("producer_ready")
-    PLAYBACK_SPEED_Q_OFFSET          : ClassVar[Final] = _LAYOUT.offset("playback_speed_q")
-    START_TIMESTAMP_OFFSET           : ClassVar[Final] = _LAYOUT.offset("start_timestamp")
-    WRITE_TIMESTAMP_OFFSET           : ClassVar[Final] = _LAYOUT.offset("write_timestamp")
-    REQUESTED_TIMESTAMP_OFFSET       : ClassVar[Final] = _LAYOUT.offset("requested_timestamp")
-    MAIN_PROCESS_HEARTBEAT_NS_OFFSET : ClassVar[Final] = _LAYOUT.offset("main_process_heartbeat_ns")
-    STIM_WRITE_TIMESTAMP_OFFSET      : ClassVar[Final] = _LAYOUT.offset("stim_write_timestamp")
-    PLAYBACK_SEEK_TIMESTAMP_OFFSET   : ClassVar[Final] = _LAYOUT.offset("playback_seek_timestamp")
-    WRITE_INDEX_OFFSET               : ClassVar[Final] = _LAYOUT.offset("write_index")
-    SPIKE_WRITE_INDEX_OFFSET         : ClassVar[Final] = _LAYOUT.offset("spike_write_index")
-    SPIKE_COUNT_OFFSET               : ClassVar[Final] = _LAYOUT.offset("spike_count")
-    STIM_WRITE_INDEX_OFFSET          : ClassVar[Final] = _LAYOUT.offset("stim_write_index")
-    STIM_COUNT_OFFSET                : ClassVar[Final] = _LAYOUT.offset("stim_count")
-    MAX_SPIKES_OFFSET                : ClassVar[Final] = _LAYOUT.offset("max_spikes")
-    MAX_STIMS_OFFSET                 : ClassVar[Final] = _LAYOUT.offset("max_stims")
-    DATASTREAM_WRITE_INDEX_OFFSET    : ClassVar[Final] = _LAYOUT.offset("datastream_write_index")
-    DATASTREAM_COUNT_OFFSET          : ClassVar[Final] = _LAYOUT.offset("datastream_count")
-    MAX_DATASTREAM_EVENTS_OFFSET     : ClassVar[Final] = _LAYOUT.offset("max_datastream_events")
-    DATASTREAM_HEAP_SIZE_OFFSET      : ClassVar[Final] = _LAYOUT.offset("datastream_heap_size")
-    DATASTREAM_HEAP_WRITE_OFFSET     : ClassVar[Final] = _LAYOUT.offset("datastream_heap_write_offset")
-    DATASTREAM_HEAP_GENERATION_OFFSET: ClassVar[Final] = _LAYOUT.offset("datastream_heap_generation")
-    PLAYBACK_SEEK_SEQUENCE_OFFSET    : ClassVar[Final] = _LAYOUT.offset("playback_seek_sequence")
-    STIM_UPDATE_SEQUENCE_OFFSET      : ClassVar[Final] = _LAYOUT.offset("stim_update_sequence")
-    DATASTREAM_UPDATE_SEQUENCE_OFFSET: ClassVar[Final] = _LAYOUT.offset("datastream_update_sequence")
+    MAGIC_OFFSET                         : ClassVar[Final] = _LAYOUT.offset("magic")
+    VERSION_OFFSET                       : ClassVar[Final] = _LAYOUT.offset("version")
+    SEQUENCE_NUMBER_OFFSET               : ClassVar[Final] = _LAYOUT.offset("sequence_number")
+    CHANNEL_COUNT_OFFSET                 : ClassVar[Final] = _LAYOUT.offset("channel_count")
+    FRAMES_PER_SECOND_OFFSET             : ClassVar[Final] = _LAYOUT.offset("frames_per_second")
+    BUFFER_DURATION_FRAMES_OFFSET        : ClassVar[Final] = _LAYOUT.offset("buffer_duration_frames")
+    PAUSE_FLAG_OFFSET                    : ClassVar[Final] = _LAYOUT.offset("pause_flag")
+    SHUTDOWN_FLAG_OFFSET                 : ClassVar[Final] = _LAYOUT.offset("shutdown_flag")
+    PRODUCER_READY_OFFSET                : ClassVar[Final] = _LAYOUT.offset("producer_ready")
+    PLAYBACK_SPEED_Q_OFFSET              : ClassVar[Final] = _LAYOUT.offset("playback_speed_q")
+    START_TIMESTAMP_OFFSET               : ClassVar[Final] = _LAYOUT.offset("start_timestamp")
+    WRITE_TIMESTAMP_OFFSET               : ClassVar[Final] = _LAYOUT.offset("write_timestamp")
+    REQUESTED_TIMESTAMP_OFFSET           : ClassVar[Final] = _LAYOUT.offset("requested_timestamp")
+    MAIN_PROCESS_HEARTBEAT_NS_OFFSET     : ClassVar[Final] = _LAYOUT.offset("main_process_heartbeat_ns")
+    STIM_WRITE_TIMESTAMP_OFFSET          : ClassVar[Final] = _LAYOUT.offset("stim_write_timestamp")
+    PLAYBACK_SEEK_TIMESTAMP_OFFSET       : ClassVar[Final] = _LAYOUT.offset("playback_seek_timestamp")
+    WRITE_INDEX_OFFSET                   : ClassVar[Final] = _LAYOUT.offset("write_index")
+    SPIKE_WRITE_INDEX_OFFSET             : ClassVar[Final] = _LAYOUT.offset("spike_write_index")
+    SPIKE_COUNT_OFFSET                   : ClassVar[Final] = _LAYOUT.offset("spike_count")
+    STIM_WRITE_INDEX_OFFSET              : ClassVar[Final] = _LAYOUT.offset("stim_write_index")
+    STIM_COUNT_OFFSET                    : ClassVar[Final] = _LAYOUT.offset("stim_count")
+    MAX_SPIKES_OFFSET                    : ClassVar[Final] = _LAYOUT.offset("max_spikes")
+    MAX_STIMS_OFFSET                     : ClassVar[Final] = _LAYOUT.offset("max_stims")
+    DATASTREAM_WRITE_INDEX_OFFSET        : ClassVar[Final] = _LAYOUT.offset("datastream_write_index")
+    DATASTREAM_COUNT_OFFSET              : ClassVar[Final] = _LAYOUT.offset("datastream_count")
+    MAX_DATASTREAM_EVENTS_OFFSET         : ClassVar[Final] = _LAYOUT.offset("max_datastream_events")
+    DATASTREAM_HEAP_SIZE_OFFSET          : ClassVar[Final] = _LAYOUT.offset("datastream_heap_size")
+    DATASTREAM_HEAP_WRITE_OFFSET         : ClassVar[Final] = _LAYOUT.offset("datastream_heap_write_offset")
+    DATASTREAM_HEAP_GENERATION_OFFSET    : ClassVar[Final] = _LAYOUT.offset("datastream_heap_generation")
+    PLAYBACK_SEEK_SEQUENCE_OFFSET        : ClassVar[Final] = _LAYOUT.offset("playback_seek_sequence")
+    STIM_UPDATE_SEQUENCE_OFFSET          : ClassVar[Final] = _LAYOUT.offset("stim_update_sequence")
+    DATASTREAM_UPDATE_SEQUENCE_OFFSET    : ClassVar[Final] = _LAYOUT.offset("datastream_update_sequence")
+    PLAYBACK_END_TIMESTAMP_OFFSET        : ClassVar[Final] = _LAYOUT.offset("playback_end_timestamp")
+    PLAYBACK_APPLIED_SEEK_SEQUENCE_OFFSET: ClassVar[Final] = _LAYOUT.offset("playback_applied_seek_sequence")
 
-    magic                       : int = MAGIC
-    version                     : int = VERSION
-    sequence_number             : int = 0  # Increments on each update for detecting torn reads
-    channel_count               : int = DEFAULT_CHANNEL_COUNT
-    frames_per_second           : int = DEFAULT_FRAMES_PER_SECOND
-    buffer_duration_frames      : int = DEFAULT_BUFFER_SIZE_FRAMES
-    start_timestamp             : int = 0
-    write_timestamp             : int = 0
-    write_index                 : int = 0
-    pause_flag                  : int = 0
-    shutdown_flag               : int = 0
-    producer_ready              : int = 0  # Producer sets this when ready
-    playback_speed_q            : int = 0  # speed * 4 (0 treated as 1x for backwards compat)
-    spike_write_index           : int = 0
-    spike_count                 : int = 0
-    stim_write_index            : int = 0
-    stim_count                  : int = 0
-    max_spikes                  : int = DEFAULT_MAX_SPIKES
-    max_stims                   : int = DEFAULT_MAX_STIMS
-    requested_timestamp         : int = 0  # Consumer sets this to request data in accelerated mode
-    datastream_write_index      : int = 0
-    datastream_count            : int = 0
-    max_datastream_events       : int = DEFAULT_MAX_DATASTREAM_EVENTS
-    main_process_heartbeat_ns   : int = 0  # Updated periodically by main process for debugger detection
-    datastream_heap_size        : int = DEFAULT_DATASTREAM_HEAP_SIZE_BYTES
-    datastream_heap_write_offset: int = 0  # Current write position in heap (circular)
-    datastream_heap_generation  : int = 0  # Increments each time heap wraps
-    stim_write_timestamp        : int = 0  # Main process sets this after writing stims to ring
-    playback_seek_sequence      : int = 0  # Main process increments to request a playback seek
-    playback_seek_timestamp     : int = 0  # Target timestamp for the latest playback seek request
-    stim_update_sequence        : int = 0  # Odd while stim ring write is in progress
-    datastream_update_sequence  : int = 0  # Odd while datastream heap/index write is in progress
+    magic                         : int = MAGIC
+    version                       : int = VERSION
+    sequence_number               : int = 0  # Increments on each update for detecting torn reads
+    channel_count                 : int = DEFAULT_CHANNEL_COUNT
+    frames_per_second             : int = DEFAULT_FRAMES_PER_SECOND
+    buffer_duration_frames        : int = DEFAULT_BUFFER_SIZE_FRAMES
+    start_timestamp               : int = 0
+    write_timestamp               : int = 0
+    write_index                   : int = 0
+    pause_flag                    : int = 0
+    shutdown_flag                 : int = 0
+    producer_ready                : int = 0  # Producer sets this when ready
+    playback_speed_q              : int = 0  # speed * 4 (0 treated as 1x for backwards compat)
+    spike_write_index             : int = 0
+    spike_count                   : int = 0
+    stim_write_index              : int = 0
+    stim_count                    : int = 0
+    max_spikes                    : int = DEFAULT_MAX_SPIKES
+    max_stims                     : int = DEFAULT_MAX_STIMS
+    requested_timestamp           : int = 0  # Consumer sets this to request data in accelerated mode
+    datastream_write_index        : int = 0
+    datastream_count              : int = 0
+    max_datastream_events         : int = DEFAULT_MAX_DATASTREAM_EVENTS
+    main_process_heartbeat_ns     : int = 0  # Updated periodically by main process for debugger detection
+    datastream_heap_size          : int = DEFAULT_DATASTREAM_HEAP_SIZE_BYTES
+    datastream_heap_write_offset  : int = 0  # Current write position in heap (circular)
+    datastream_heap_generation    : int = 0  # Increments each time heap wraps
+    stim_write_timestamp          : int = 0  # Main process sets this after writing stims to ring
+    playback_seek_sequence        : int = 0  # Main process increments to request a playback seek
+    playback_seek_timestamp       : int = 0  # Target timestamp for the latest playback seek request
+    stim_update_sequence          : int = 0  # Odd while stim ring write is in progress
+    datastream_update_sequence    : int = 0  # Odd while datastream heap/index write is in progress
+    playback_end_timestamp        : int = 0  # Finite playback limit; zero identifies normal SDK operation
+    playback_applied_seek_sequence: int = 0  # Published after the producer has reset the rings for a seek
 
 @dataclass
 class SpikeRecord:
     """
     Binary layout for a spike in shared memory.
+
+    Samples are centred µV values, as in hardware Spike.samples and recordings.
 
     Layout:
         Offset  Size  Field
@@ -316,7 +331,7 @@ class SpikeRecord:
         8       4     channel
         12      4     channel_mean_sample (float32)
         16      300   samples (75 × float32)
-        316     4     padding
+        316     4     samples_available (uint32)
         320     (end)
     """
     _LAYOUT: ClassVar = _BinaryLayout(
@@ -324,7 +339,7 @@ class SpikeRecord:
         ("channel",             "I"),
         ("channel_mean_sample", "f"),
         ("samples",             f"{SPIKE_SAMPLES_TOTAL}f"),
-        (None,                  "4x"),
+        ("samples_available",   "I"),
     )
     _FIXED_LAYOUT: ClassVar[Final] = _BinaryLayout(
         ("timestamp",           "q"),
@@ -344,6 +359,34 @@ class SpikeRecord:
     channel            : int
     channel_mean_sample: float
     samples            : ndarray
+    samples_available  : bool = True
+
+    def _load_samples(
+        self,
+        buffer                   : "SharedDataBuffer",
+        uV_per_sample_unit       : float,
+        request_data_to_timestamp: Callable[[int], None] | None = None,
+    ) -> tuple[float, ndarray]:
+        """Read and centre this spike's waveform from the shared raw buffer."""
+        sample_from_timestamp = self.timestamp - SPIKE_SAMPLES_BEFORE
+        sample_to_timestamp   = sample_from_timestamp + SPIKE_SAMPLES_TOTAL
+
+        if request_data_to_timestamp is not None:
+            request_data_to_timestamp(sample_to_timestamp)
+        if not buffer.wait_for_timestamp(sample_to_timestamp, timeout_seconds=30.0):
+            raise Exception("read did not succeed")
+        if sample_from_timestamp < buffer.start_timestamp:
+            raise Exception("read did not succeed")
+
+        raw_frames  = buffer.read_frames(sample_from_timestamp, SPIKE_SAMPLES_TOTAL)
+        raw_samples = raw_frames[:, self.channel].astype(np.float32)
+        mean_sample = (
+            self.channel_mean_sample
+            if np.isfinite(self.channel_mean_sample)
+            else float(np.mean(raw_samples))
+        )
+        samples = (raw_samples - mean_sample) * uV_per_sample_unit
+        return mean_sample, np.ascontiguousarray(samples, dtype=np.float32)
 
     def pack_into(self, buffer, offset: int) -> None:
         """Pack spike directly into an existing writable buffer."""
@@ -366,7 +409,12 @@ class SpikeRecord:
         )
 
         buffer[offset + self.SAMPLES_OFFSET:offset + self.PACKED_SIZE] = samples.tobytes()
-        buffer[offset + self.PACKED_SIZE:offset + self.SIZE] = b"\x00" * (self.SIZE - self.PACKED_SIZE)
+        struct.pack_into(
+            "<I",
+            buffer,
+            offset + self.PACKED_SIZE,
+            int(self.samples_available),
+        )
 
     @classmethod
     def unpack_from(cls, buffer, offset: int) -> SpikeRecord:
@@ -385,7 +433,8 @@ class SpikeRecord:
             timestamp           = timestamp,
             channel             = channel,
             channel_mean_sample = channel_mean,
-            samples             = samples
+            samples             = samples,
+            samples_available   = bool(struct.unpack_from("<I", buffer, offset + cls.PACKED_SIZE)[0]),
         )
 
 @dataclass
@@ -585,6 +634,14 @@ class SharedDataBuffer:
         self._shm_datastream_heap  = shm_datastream_heap
         self._is_producer          = is_producer
         self._name_prefix          = name_prefix or self._extract_prefix_from_shm_name(shm_header.name)
+
+        # Handle to the producer subprocess, used to track whether it is still
+        # alive so a blocking wait (wait_for_timestamp) raises instead of hanging
+        # forever if the producer dies.
+        #
+        # Set by BaseProducer.start() when it owns the subprocess; left None for
+        # buffers attached without starting one (e.g. the WebSocket server).
+        self._producer_handle: PopenProcess | None = None
 
         # Read header to get buffer configuration
         header = self._read_header()
@@ -1208,12 +1265,12 @@ class SharedDataBuffer:
 
     @property
     def requested_timestamp(self) -> int:
-        """Consumer-requested timestamp for accelerated mode."""
+        """User-requested timestamp from blocking reads (i.e. from neurons.read or closed-loop)."""
         return int(self._hdr_requested_ts[0])
 
     @requested_timestamp.setter
     def requested_timestamp(self, value: int) -> None:
-        """Set the requested timestamp (consumer tells producer how far to advance)."""
+        """Set the requested timestamp (should only be used by user facing blocking reads)."""
         self._hdr_requested_ts[0] = value
 
     @property
@@ -1243,6 +1300,24 @@ class SharedDataBuffer:
         """Total number of data stream events written to the shared ring."""
         assert self._shm_header.buf is not None
         return struct.unpack_from("<I", self._shm_header.buf, BufferHeader.DATASTREAM_COUNT_OFFSET)[0]
+
+    @property
+    def playback_end_timestamp(self) -> int:
+        assert self._shm_header.buf is not None
+        return struct.unpack_from("<q", self._shm_header.buf, BufferHeader.PLAYBACK_END_TIMESTAMP_OFFSET)[0]
+
+    @playback_end_timestamp.setter
+    def playback_end_timestamp(self, timestamp: int) -> None:
+        self._write_header_field(BufferHeader.PLAYBACK_END_TIMESTAMP_OFFSET, "<q", timestamp)
+
+    @property
+    def playback_applied_seek_sequence(self) -> int:
+        assert self._shm_header.buf is not None
+        return struct.unpack_from("<I", self._shm_header.buf, BufferHeader.PLAYBACK_APPLIED_SEEK_SEQUENCE_OFFSET)[0]
+
+    @playback_applied_seek_sequence.setter
+    def playback_applied_seek_sequence(self, sequence: int) -> None:
+        self._write_header_field(BufferHeader.PLAYBACK_APPLIED_SEEK_SEQUENCE_OFFSET, "<I", sequence)
 
     def request_playback_seek(self, timestamp: int) -> None:
         """Request that the playback producer seek to *timestamp*."""
@@ -2117,6 +2192,24 @@ class SharedDataBuffer:
             # Older than previous generation - definitely overwritten
             return False
 
+    def _raise_if_producer_dead(self, target_timestamp: int) -> None:
+        """
+        Raise a RuntimeError if the producer subprocess died before reaching
+        target_timestamp. The subprocess's own traceback should already be
+        on stderr.
+        """
+        handle = self._producer_handle
+        if handle is None or handle.is_alive():
+            return
+        # The producer may have written the final frames and then exited on a
+        # later error; honour data that did land before crashing.
+        if int(self._hdr_write_ts[0]) >= target_timestamp:
+            return
+        raise RuntimeError(
+            f"Producer subprocess exited (code {handle.exitcode}) before reaching "
+            f"timestamp {target_timestamp}."
+        )
+
     def wait_for_timestamp(
         self,
         target_timestamp: int,
@@ -2135,6 +2228,10 @@ class SharedDataBuffer:
 
         Returns:
             True if data is available, False if timeout
+
+        Raises:
+            RuntimeError: if the producer subprocess died before target_timestamp
+                was reached (see `_raise_if_producer_dead`).
         """
 
         # Quick check if data is already available (common case)
@@ -2151,7 +2248,7 @@ class SharedDataBuffer:
         # Spin-wait threshold: for waits shorter than this, just spin (more accurate)
         # macOS has ~1ms sleep granularity, so spin for the final 2ms
         spin_threshold_ns = 2_000_000  # 2ms
-        accelerated_spins = 0
+        spin_count        = 0
 
         while True:
             current_ts = int(write_ts_view[0])
@@ -2165,24 +2262,32 @@ class SharedDataBuffer:
             # Detect accelerated mode: if requested_timestamp >= target, producer
             # should be advancing quickly - poll without sleeping
             if int(requested_ts_view[0]) >= target_timestamp:
-                if accelerated_spins < ACCELERATED_WAIT_SPIN_POLLS:
-                    accelerated_spins += 1
+                if spin_count < SPIN_COUNT_PER_POLL:
+                    spin_count += 1
                 else:
                     # Accelerated mode: yield while polling to avoid monopolising the CPU.
-                    accelerated_spins = 0
+                    spin_count = 0
+                    self._raise_if_producer_dead(target_timestamp)
                     time.sleep(0)
                 continue
 
             # Real-time mode: hybrid sleep/spin approach
-            accelerated_spins = 0
-            frames_remaining  = target_timestamp - current_ts
-            expected_wait_ns  = frames_remaining * frame_duration_ns
+            frames_remaining = target_timestamp - current_ts
+            expected_wait_ns = frames_remaining * frame_duration_ns
 
             if expected_wait_ns > spin_threshold_ns:
                 # Sleep for most of the wait, wake up early to spin
+                spin_count = 0
+                self._raise_if_producer_dead(target_timestamp)
                 sleep_ns = expected_wait_ns - spin_threshold_ns
                 time.sleep(sleep_ns * 1e-9)
-            # else: spin-wait (just loop back immediately)
+            else:
+                # Final spin-wait near the deadline. Check liveness periodically so a
+                # producer that dies within the spin window can't hang the consumer.
+                spin_count += 1
+                if spin_count >= SPIN_COUNT_PER_POLL:
+                    spin_count = 0
+                    self._raise_if_producer_dead(target_timestamp)
 
     def close(self, unlink: bool = False) -> None:
         """

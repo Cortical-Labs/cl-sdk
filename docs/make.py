@@ -52,7 +52,7 @@ if __name__ == "__main__":
         favicon            = f"{base_url}/favicon.png",
         logo               = f"{base_url}/images/logo.svg",
         logo_link          = "https://corticallabs.com",
-        math               = True,
+        math               = False,
         show_source        = False,
         template_directory = here
         )
@@ -198,7 +198,7 @@ if __name__ == "__main__":
         html_text = html_file.read_text(encoding="utf-8")
         cleaned_html = pattern.sub("", html_text)
         if base_url:
-            cleaned_html = cleaned_html.replace('url("/images/', f'url("{base_url}/images/')
+            cleaned_html = cleaned_html.replace('url("/images/', f'url("{base_url}/images/').replace('src="/images/', f'src="{base_url}/images/')
         if cleaned_html != html_text:
             html_file.write_text(cleaned_html, encoding="utf-8")
 

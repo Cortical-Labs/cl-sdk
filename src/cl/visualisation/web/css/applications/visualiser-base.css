@@ -1,0 +1,116 @@
+:root {
+    --bg-color: #f9f9f9;
+    --text-color: #000000;
+    --border-color: #ddd;
+    --details-bg: transparent;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg-color: #1a1a1a;
+        --text-color: #e0e0e0;
+        --border-color: #444;
+        --details-bg: transparent;
+    }
+}
+
+html {
+    min-height: 100%;
+    width: 100%;
+    overflow-x: hidden;
+    background-color: var(--bg-color);
+    touch-action: pan-y pinch-zoom;
+    /* Contain horizontal overscroll, but let vertical overscroll chain back to
+       the parent page once the iframe reaches its scroll limit. */
+    overscroll-behavior-x: contain;
+    overscroll-behavior-y: auto;
+}
+
+body {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 20px;
+    overflow-x: hidden;
+    background-color: var(--bg-color);
+    color: var(--text-color);
+    touch-action: pan-y pinch-zoom;
+    overscroll-behavior-x: contain;
+    overscroll-behavior-y: auto;
+}
+
+#visualiser {
+    min-width: 0;
+    max-width: 100%;
+}
+
+html.cl-host-fullscreen,
+body.cl-host-fullscreen {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    overflow: auto;
+    background-color: var(--bg-color);
+}
+
+body.cl-host-fullscreen {
+    max-width: unset;
+    padding: 0;
+}
+
+body.cl-host-fullscreen #visualiser {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    overflow: auto;
+    padding: 10px;
+    margin: 0 auto;
+    max-width: 1440px;
+}
+
+@media (max-width: 760px) {
+    body {
+        width: 100%;
+        max-width: 100%;
+        padding: 10px;
+    }
+
+    #visualiser {
+        width: 100%;
+        min-width: 0;
+    }
+}
+
+fieldset {
+    margin-bottom: 10px;
+    border: 1px solid var(--border-color);
+    padding: 15px;
+    border-radius: 5px;
+}
+
+legend {
+    font-weight: var(--cl-font-weight-semi-bold);
+    font-size: 1.1em;
+    color: var(--text-color);
+}
+
+details {
+    padding: 1px 10px;
+    /* border: 1px solid #ddd;
+    border-radius: 5px; */
+    overflow: hidden;
+    background-color: var(--details-bg);
+}
+
+.description, p {
+    font-size: 0.9em;
+    font-weight: var(--cl-font-weight) !important;
+    color: var(--description-color);
+    margin-top: 3px;
+    margin-bottom: 5px;
+}
+
+label {
+    display: block;
+    font-weight: var(--cl-font-weight-semi-bold);
+    margin-bottom: 3px;
+}

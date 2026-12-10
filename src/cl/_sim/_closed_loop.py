@@ -156,6 +156,8 @@ class Loop:
         the previous iteration.
         @public
         """
+        self._neurons._ensure_same_thread()
+
         # Make local references
         neurons                 = self._neurons
         tick                    = self._tick
@@ -186,7 +188,7 @@ class Loop:
         # In accelerated mode, request the first batch of data from the producer (25kHz buffer)
         if use_accelerated_time and neurons._shared_buffer is not None:
             neurons._publish_stims_to_buffer_until((start_ts + frames_per_tick) * rate_mul)
-            neurons._shared_buffer.requested_timestamp = start_ts + frames_per_tick
+            neurons._request_data_to_timestamp(start_ts + frames_per_tick)
 
         # Wall clock timing for accelerated mode jitter detection
         # Will be reset after first iteration to exclude initialization overhead
@@ -273,10 +275,7 @@ class Loop:
                 # (data was requested at end of previous iteration)
                 if use_accelerated_time and neurons._shared_buffer is not None:
                     target_ts = next_ts + frames_per_tick
-                    if not neurons._shared_buffer.wait_for_timestamp(target_ts, timeout_seconds=0.1):
-                        raise TimeoutError(f"Timeout waiting for timestamp {target_ts}")
-                # read_frames uses external 25kHz parameters; read_spikes uses internal 50kHz
-                tick.frames    = read_frames(frames_per_tick, next_ts)
+                    neurons._shared_buffer.wait_for_timestamp(target_ts, timeout_seconds=None)
 
                 # Read stims for this tick AND write to shared buffer in a single
                 # call. This ensures the exact same stims are returned to the user
@@ -287,6 +286,10 @@ class Loop:
                     (next_ts + frames_per_tick) * rate_mul,
                     write_to_buffer=True,
                 )
+
+                # read_frames uses external 25kHz parameters; read_spikes uses internal 50kHz
+                tick.frames    = read_frames(frames_per_tick, next_ts)
+
                 tick.analysis  = \
                     DetectionResult(
                         start_timestamp = next_ts,
@@ -344,7 +347,14 @@ class Loop:
 
                     # Request data for next tick only to keep producer one tick ahead (25kHz buffer)
                     neurons._publish_stims_to_buffer_until((next_ts + frames_per_tick) * rate_mul)
-                    neurons._shared_buffer.requested_timestamp = next_ts + frames_per_tick
+                    neurons._request_data_to_timestamp(next_ts + frames_per_tick)
+
+            # Loop has finished, however, we need to ensure that the last tick
+            # has taken the full amount of time.
+            if not use_accelerated_time:
+                neurons._sleep_until(next_ts + frames_per_tick)
+            neurons._shared_buffer.wait_for_timestamp(next_ts + frames_per_tick, timeout_seconds=None)
+
         finally:
             # Loop finished - pause producer in accelerated mode to prevent it racing ahead
             if use_accelerated_time and neurons._shared_buffer is not None:

@@ -1,0 +1,203 @@
+/* Tooltip shared by the SDK visualiser and web-console spike grid. */
+[data-tooltip] {
+    position: relative;
+}
+
+[data-tooltip]::after {
+    content: attr(data-tooltip);
+    position: fixed;
+    width: max-content;
+    max-width: 300px;
+    padding: 4px 6px;
+    border-radius: 5px;
+    background-color: rgba(0, 0, 0, 0.8);
+    color: white;
+    font-size: 0.75em;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0s;
+    z-index: 1000;
+}
+
+[data-tooltip]:hover::after {
+    opacity: 1;
+}
+
+div[data-tooltip]::after {
+    left: 5px !important;
+}
+
+#visible_range_in {
+    -webkit-appearance: none;
+    appearance: none;
+    background: transparent;
+    cursor: pointer;
+    width: 200px;
+    max-width: 60vw;
+    padding-bottom: 2px;
+    vertical-align: middle;
+}
+
+#visible_range_in::-webkit-slider-runnable-track {
+    -webkit-appearance: none;
+    appearance: none;
+    background: #9999999f;
+    height: 0.5rem;
+    border-radius: 0.25rem;
+}
+
+#visible_range_in::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 1rem;
+    height: 1rem;
+    margin-top: -0.25rem;
+    background: #fff;
+    backdrop-filter: blur(5px);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    border-radius: 50%;
+    border: none;
+}
+
+input[type='range']::-moz-range-track {
+    background: #9999999f;
+    height: 0.5rem;
+    border-radius: 0.25rem;
+    border: none;
+}
+
+#visible_range_in::-moz-range-thumb {
+    width: 1rem;
+    height: 1rem;
+    background: #fff;
+    backdrop-filter: blur(5px);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    border-radius: 50%;
+    border: none;
+}
+
+#visible_range_label {
+    display: inline-block;
+    text-align: right;
+}
+
+/* Expanded single-channel detail overlay (mobile long-press) */
+#channel-detail-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(0, 0, 0, 0.35);
+    -webkit-backdrop-filter: blur(16px) saturate(125%);
+    backdrop-filter: blur(16px) saturate(125%);
+    opacity: 0;
+    transition: opacity 0.22s ease;
+}
+
+#channel-detail-overlay.open {
+    display: flex;
+    opacity: 1;
+}
+
+#channel-detail-card-track {
+    position: relative;
+    width: 100%;
+    max-width: 760px;
+    display: grid;
+}
+
+.channel-detail-card {
+    grid-area: 1 / 1;
+    width: 100%;
+    background: var(--channel-detail-card-background, var(--page-background-colour-alt, #fff));
+    border: 1px solid var(--channel-detail-card-border, var(--button-border-colour, #ccc));
+    border-radius: 18px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+    padding: 16px;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    will-change: transform, opacity;
+}
+
+#channel-detail-card {
+    transform: scale(0.96);
+    transition: transform 0.22s ease;
+}
+
+#channel-detail-overlay.open #channel-detail-card {
+    transform: scale(1);
+}
+
+#channel-detail-card-next {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.channel-detail-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+}
+
+.channel-detail-title {
+    font-weight: var(--cl-font-weight-bold);
+    font-size: 1.1em;
+}
+
+#channel-detail-close,
+.channel-detail-close-ghost {
+    border: none;
+    background: transparent;
+    font-size: 1.6em;
+    line-height: 1;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border-radius: 10px;
+    color: var(--channel-detail-close-colour, var(--page-colour, inherit));
+}
+
+#channel-detail-close {
+    cursor: pointer;
+}
+
+.channel-detail-close-ghost {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+}
+
+.channel-detail-viewport {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 3 / 2;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--electrode-tile-border, rgba(0, 0, 0, 0.08));
+    background: var(--channel-detail-viewport-background, var(--electrode-background-colour, #fff));
+    touch-action: none;
+}
+
+.channel-detail-viewport>canvas {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: var(--channel-detail-viewport-background, var(--electrode-background-colour, #fff));
+    image-rendering: var(--channel-detail-image-rendering, pixelated);
+    will-change: transform, opacity;
+}
+
+.channel-detail-hint {
+    margin-top: 12px;
+    text-align: center;
+    font-size: 0.8em;
+    opacity: 0.6;
+}

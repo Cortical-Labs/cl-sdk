@@ -173,7 +173,7 @@ The `vis.mjs` file needs to contain two definitions:
         - `attributesUpdated(dataStreamName, updatedAttributes)`: A function that handles updating attributes for a specific data stream.
             - `dataStreamName`: The name of the data stream.
             - `updatedAttributes`: The updated attributes to be applied.
-            - `bufferMs`: An optional property that defines the buffer duration in milliseconds for the visualisation. If not provided, it defaults to `1000 / 60` (approximately 16.67 ms).
+            - `bufferMs`: An optional property that defines the buffer duration in milliseconds for the visualisation. If not provided, it defaults to 100ms.
 
 ###### CSS Styling
 
@@ -353,7 +353,7 @@ function createVisualiser(uniqueId, div) {
 
     return {
         // Settings
-        bufferMs: (1000 / 60) * 10, // Optional, default is 1000 / 60
+        bufferMs: (1000 / 60) * 10, // Optional, default is 100ms
 
         // Functions
         reset,

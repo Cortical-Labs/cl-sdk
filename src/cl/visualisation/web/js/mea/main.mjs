@@ -1,17 +1,16 @@
-import * as THREE from '/visualiser/three.module.min.js';
-import { connect, getAnalysisMsPerResult, getAnalysisToRender, getBufferSize, stimulate, isBuffering, setVisibleAbsUv, getUrlSearchParams, getIsPlaybackPaused } from '/visualiser/analysis.mjs';
-import { rowColChannelLayout } from '/visualiser/layout.mjs';
+import * as THREE from './three.module.min.js';
+import { connect, getAnalysisMsPerResult, getPackedAnalysisToRender, getBufferSize, stimulate, isBuffering, setVisibleAbsUv, getUrlSearchParams, getIsPlaybackPaused, PACKED_ANALYSIS_FLAG_VALID, PACKED_ANALYSIS_FLAG_SPIKE, PACKED_ANALYSIS_FLAG_STIM } from './analysis.mjs';
+import { rowColChannelLayout, showSnackbar } from './layout.mjs';
 
 connect(); // Start analysis module connection
-
-// Channels 0, 7, 56, 63 are physically disconnected (corner electrodes)
-// Skip rendering for these to save ~6% of waveform processing
-const disconnectedChannels = new Set([0, 7, 56, 63]);
 
 const urlParams = getUrlSearchParams();
 
 // The MEA endpoint is for showing the 3D visualiser only, and needs different camera defaults (as well as a full screen toggle)
 const isMeaPage = window.location.pathname == '/mea/';
+const isSdkVisualiserPage = document.documentElement.dataset.visualiserHost === 'sdk' ||
+    window.location.pathname === '/visualiser' ||
+    window.location.pathname.startsWith('/visualiser/');
 
 // Similar to the /vis endpoint, the ?jupyterMode=1 parameter indicates we're embedded in a Jupyter notebook.
 // In Jupyter mode, click to stim is disabled, 2D mode is forced, keyboard shortcuts are disabled, and the visible range is fixed to 100uV.
@@ -32,7 +31,7 @@ const cameraBaseFovDeg = 90;
 
 const zoomLevels = {
     min    : { pos: { ...cameraPos }, lookAt: { ...lookAt } },
-    max    : { pos: { x: 0, y: 15, z: 9 }, lookAt: { x: 0, y: 0, z: 4 } },
+    max    : { pos: { x: 0, y: 15, z: isSdkVisualiserPage ? 9 : 8 }, lookAt: { x: 0, y: 0, z: 4 } },
     current: { pos: { ...cameraPos }, lookAt: { ...lookAt } }
 };
 let currentZoom = 0.0;
@@ -120,6 +119,11 @@ let middleClickStartY      = 0;
 let middleClickLastX       = 0;
 let middleClickLastY       = 0;
 
+// Touch gesture state
+let activeTouches     = [];
+let lastTouchCentroid = null;
+let lastTouchDistance = null;
+
 // Free camera mode (trackpad) vs snapped mode (keyboard)
 let isFreeCameraMode   = false;
 let freeCameraPosition = null;   // Stores current free camera target position
@@ -149,6 +153,7 @@ const measurementPlanes  = paramToNumber('linesPerElectrode', 1, 64, 8);
 const frontPlaneIndex    = measurementPlanes - 1;
 const measurementHeight  = 24;
 const textureWidth       = paramToNumber('measurementsPerLine', 8, 1024, 192);
+const channelCount       = 64;
 const spikeColour        = windowStyle.getPropertyValue('--electrode-spike-fill-colour');
 const spikeOutlineColour = windowStyle.getPropertyValue('--electrode-spike-indicator-colour');
 const stimColour         = windowStyle.getPropertyValue('--electrode-stim-fill-colour');
@@ -170,21 +175,22 @@ const DEBUG_MODE = paramToNumber('debugMode', 0, 1, 0) === 1;
 // 'auto' will detect based on device, 'low', 'medium', 'high' are manual overrides
 const qualityPreset = urlParams.get('quality') || 'auto';
 
-// Auto-detect low-end devices
-function detectLowEndDevice() {
-    // Check for mobile/tablet devices
-    const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
 
-    // Check for low core count (likely integrated GPU)
-    const lowCoreCount = navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4;
+// Auto-detect low-end devices. Four-core desktops and high-DPI desktops are not
+// automatically downgraded: high DPI is considered weak only on a mobile device
+// that also reports fewer than four logical cores. Explicit `quality` always wins.
+function detectLowEndDevice() {
+    // Check for low core count
+    const lowCoreCount = navigator.hardwareConcurrency && navigator.hardwareConcurrency < 4;
 
     // Check device memory (if available, Chrome only)
     const lowMemory = navigator.deviceMemory && navigator.deviceMemory <= 4;
 
     // Check for high DPI on potentially weak device (tablets, low-end laptops)
-    const highDpiLowEnd = window.devicePixelRatio > 1.5 && (isMobile || lowCoreCount);
+    const highDpiLowEnd = window.devicePixelRatio > 1.5 && (isMobile && lowCoreCount);
 
-    return isMobile || (lowCoreCount && lowMemory) || highDpiLowEnd;
+    return (lowCoreCount && lowMemory) || highDpiLowEnd;
 }
 
 // Quality settings based on preset
@@ -285,18 +291,40 @@ mediaQuery.addEventListener('change', (e) => {
     stimOutlineColourObject.set(windowStyle.getPropertyValue('--electrode-stim-colour'));
     noSpikeColourObject.set(windowStyle.getPropertyValue('--electrode-3d-min-max-colour'));
     cellOutlineColourObject.set(windowStyle.getPropertyValue('--electrode-3d-cell-outline-colour'));
+    refreshWaveformColours();
 
     renderer.domElement.style.filter = windowStyle.getPropertyValue('--canvas-3d-filter');
 
-    // Update geometry vertex colors directly
+    // Update packed waveform and marker colour resources.
     refreshAllMarkerColors();
-    setupPlaneMaterialCache(); // Ensure materials are refreshed
 
     continueAnimation();
 });
 
 const halfElectrodeWidth = electrodeWidth / 2;
 const halfElectrodeDepth = electrodeDepth / 2;
+
+// Packed rendering retains every physical channel, including the four corner
+// electrodes. These maps bridge channel numbers, texture rows, and grid positions.
+const renderChannels = [];
+const channelTextureRows = new Int16Array(channelCount).fill(-1);
+const channelRows = new Int8Array(channelCount).fill(-1);
+const channelCols = new Int8Array(channelCount).fill(-1);
+for (let rowIndex = 0; rowIndex < gridSize; rowIndex++) {
+    for (let colIndex = 0; colIndex < gridSize; colIndex++) {
+        const channel = rowColChannelLayout[rowIndex][colIndex];
+        channelRows[channel] = rowIndex;
+        channelCols[channel] = colIndex;
+    }
+}
+for (let channel = 0; channel < channelCount; channel++) {
+    // Keep the 3D history rows channel-major, matching the packed analysis
+    // buffer and the 2D renderer. There is no row compression now that all
+    // physical channels are rendered.
+    channelTextureRows[channel] = channel;
+    renderChannels.push(channel);
+}
+const renderChannelCount = renderChannels.length;
 
 const totalWidth = (gridSize * electrodeWidth) + ((gridSize - 1) * gapSizeX);
 const totalDepth = (gridSize * electrodeDepth) + ((gridSize - 1) * gapSizeZ);
@@ -309,11 +337,30 @@ let lastTimestamp  = undefined;
 const visualiserContainer = document.querySelector('#visualiser-container');
 const rendererElement     = document.querySelector('#renderer');
 
-const grid              = [];
-const rowMarkers        = []; // Per-row, per-plane marker instanced meshes
-const rowWaveforms      = []; // Per-row, per-plane merged waveform meshes
-const planePositions    = [];
-const channelBrightness = new Float32Array(64).fill(1.0);
+const grid                   = [];
+const planePositions         = [];
+const markerPlaneOpacities   = new Float32Array(measurementPlanes);
+const waveformPlaneOpacities = new Float32Array(measurementPlanes);
+const waveformPlaneDepths    = new Float32Array(measurementPlanes);
+const planeHistorySlots      = new Int32Array(measurementPlanes);
+const historySlotPlanes      = new Int32Array(measurementPlanes);
+const channelBrightness      = new Float32Array(channelCount).fill(1.0);
+const channelFocus           = new Float32Array(channelCount).fill(1.0);
+
+// A frame can span at most one operation per measurement plane. Reuse typed
+// scratch storage instead of allocating an array of operation objects per frame.
+const drawOperationPlanes    = new Uint8Array(measurementPlanes);
+const drawOperationPositions = new Uint16Array(measurementPlanes);
+const drawOperationAmounts   = new Uint16Array(measurementPlanes);
+
+function refreshWaveformColours() {
+    if (packedWaveformMaterial)
+        packedWaveformMaterial.uniforms.waveformColour.value.set(
+            noSpikeColourObject.b,
+            noSpikeColourObject.g,
+            noSpikeColourObject.r
+        );
+}
 
 const flashBrightness = paramToNumber('flashBrightness', 1, 10, 2.3, true);
 const flashDecayRate  = paramToNumber('flashDecayRate', 0, 0.999, 0.99, true);
@@ -332,11 +379,114 @@ let tooltip = null;
 let lastDrawCalls = 0;
 let lastTriangles = 0;
 
-const dummy = new THREE.Object3D();
+/*
+ * MEA RENDERING ARCHITECTURE
+ * ==========================
+ *
+ * The waveform path is deliberately organised around a small, fixed draw-call
+ * count. The previous renderer cloned waveform and marker meshes, materials,
+ * geometry attributes, and spike uniform arrays for every row and history
+ * plane. The waveform/event portion now has this draw topology, in addition to
+ * any visible interaction outline and the post-processing passes:
+ *
+ *   1 instanced waveform mesh
+ *   1 instanced spike marker mesh, when spikes exist
+ *   1 instanced stimulation marker mesh, when stim events exist
+ *
+ * Waveform geometry and history
+ * -----------------------------
+ * The waveform base geometry contains `textureWidth` min/max quads. At the
+ * default settings this is 192 quads. Instances identify a rendered channel
+ * and logical history plane, giving 64 channels x 8 planes = 512 instances.
+ * The vertex shader fetches RGBA16UI history texels and constructs final world
+ * positions. Texel channels are [minimum, maximum, flags, reserved].
+ *
+ * History is addressed through logical planes and reusable physical slots.
+ * `planeHistorySlots` maps logical plane to physical texture slot, while
+ * `historySlotPlanes` provides the inverse mapping used by markers. Recycling
+ * these mappings moves the ring without copying complete history planes.
+ * Physical slots are tiled across rows when a single texture row would exceed
+ * the GPU's maximum texture width.
+ *
+ * Two GPU history textures share the current CPU backing store. Only the
+ * texture that was not sampled by the previous frame is updated, then the
+ * selected texture index is flipped after rendering. Dirty ranges are tracked
+ * for both textures because each texture must receive a change before it is
+ * safe to sample on a later frame.
+ *
+ * Events and markers
+ * ------------------
+ * Waveform flash events use a small RGBA32F ring texture instead of cloned
+ * `spikeData[32]` uniforms. Each row belongs to one physical slot and electrode
+ * row. Texel zero stores [ring start, event count], followed by up to 32 event
+ * texels containing [sample U, event time, electrode column, active flag].
+ *
+ * Spike and stimulation markers retain canonical CPU event lists until their
+ * physical history slot is recycled. Each frame those lists are compacted into
+ * the two visible marker instance buffers. Both marker types sample a shared
+ * two-column atlas, including its explicitly rendered mip levels, so atlas
+ * batching does not reduce marker quality.
+ *
+ * Conservative instance culling
+ * -----------------------------
+ * Three.js mesh-level frustum culling remains disabled because shader-generated
+ * positions are not represented by the base geometry bounds, and one global
+ * mesh can only be accepted or rejected as a whole. Instead, the CPU tests the
+ * maximum possible channel-plane bounds and compacts only visible instances.
+ * Bounds include maximum waveform amplitude, marker dimensions, extra world
+ * padding, an expanded screen margin, and hysteresis. Only camera side planes
+ * are tested. A partially visible channel-plane keeps all of its sample quads.
+ * This intentionally favours rendering too much over edge popping.
+ *
+ * Per-frame order
+ * ---------------
+ *   1. Advance logical planes and recycle completed physical slots.
+ *   2. Write new packed analysis and append event records.
+ *   3. Update fade, depth, brightness, and focus uniform arrays.
+ *   4. Compact visible waveform and marker instances.
+ *   5. Upload dirty rectangles to the safe ping-pong textures.
+ *   6. Draw the scene and only the enabled post-processing passes.
+ *   7. Flip the texture index for the next frame.
+ *
+ * Post-processing fast paths
+ * --------------------------
+ * The scene always renders once into the MSAA target. Bloom extraction, bloom
+ * blur, bloom composition, and tilt-shift passes run only when both their
+ * quality setting and current strength require them. If neither effect is
+ * active, a single pass-through draw resolves the MSAA target to the screen.
+ * Debug draw-call and triangle statistics are accumulated across every pass.
+ *
+ * Runtime diagnostics
+ * -------------------
+ * `frustumCulling=0` disables manual instance culling. `frustumCullMargin`
+ * controls the NDC entry margin and defaults to 0.2, equal to 10 percent of the
+ * viewport on each edge. Visible instances use an additional 0.1 hysteresis
+ * margin before they may be removed.
+ */
 
-// Marker texture cache
-let spikeMarkerTexture = null;
-let stimMarkerTexture = null;
+// Marker texture atlas cache. Spike occupies the left half, stim the right.
+let   markerAtlasTexture      = null;
+let   packedWaveformMaterial  = null;
+let   packedWaveformMesh      = null;
+let   packedWaveformInstances = null;
+let   packedHistoryState      = null;
+let   packedEventState        = null;
+const packedMarkerMaterials   = [];
+const packedMarkerMeshes      = {};
+const packedMarkerBuffers     = {};
+
+// Culling state described in the architecture notes above. Visibility is keyed
+// by logical plane and physical channel, not by the current compacted index.
+const frustumCullingEnabled =
+    paramToNumber('frustumCulling', 0, 1, 1) === 1;
+const frustumCullEnterMargin =
+    paramToNumber('frustumCullMargin', 0, 1, 0.2, true);
+const frustumCullExitMargin = Math.min(1, frustumCullEnterMargin + 0.1);
+const frustumCullWorldPadding = 4;
+const packedChannelPlaneVisibility = new Uint8Array(
+    channelCount * measurementPlanes
+).fill(1);
+const packedCullClipMatrix = new THREE.Matrix4();
 
 // Helper function to draw marker at specific size with style parameters
 // mipmapLevel: 0 = highest resolution, higher = lower resolution
@@ -458,11 +608,42 @@ function drawMarker(ctx, size, fillColor, outlineColor, beamColor, markerType, m
     }
 }
 
-// Function to create a canvas-based texture for markers with custom mipmaps
-function createMarkerTexture(fillColor, outlineColor, beamColor, markerType) {
+function drawMarkerAtlasLevel(ctx, size, mipmapLevel) {
+    const spikeBeamCol = isDarkMode ? spikeOutlineColourObject : spikeColourObject;
+    const stimBeamCol  = isDarkMode ? stimOutlineColourObject : stimColourObject;
+
+    drawMarker(
+        ctx,
+        size,
+        spikeColourObject.getStyle(),
+        spikeOutlineColourObject.getStyle(),
+        spikeBeamCol.getStyle(),
+        'spike',
+        mipmapLevel
+    );
+
+    ctx.save();
+    ctx.translate(size, 0);
+    drawMarker(
+        ctx,
+        size,
+        stimColourObject.getStyle(),
+        stimOutlineColourObject.getStyle(),
+        stimBeamCol.getStyle(),
+        'stim',
+        mipmapLevel
+    );
+    ctx.restore();
+}
+
+// Build one two-column sampler for both global marker meshes. Each mip level is
+// redrawn rather than downsampled so beam width, outlines, and symbol proportions
+// remain legible at distance. A theme or quality change replaces this texture and
+// updates both materials without rebuilding geometry or marker event buffers.
+function createMarkerAtlasTexture() {
     const baseSize = currentQualitySettings.markerTextureSize;  // Quality-dependent texture size
     const canvas   = document.createElement('canvas');
-    canvas.width   = baseSize;
+    canvas.width   = baseSize * 2;
     canvas.height  = baseSize;
     const ctx      = canvas.getContext('2d', { alpha: true, willReadFrequently: false });
 
@@ -471,7 +652,7 @@ function createMarkerTexture(fillColor, outlineColor, beamColor, markerType) {
     ctx.imageSmoothingQuality = 'high';
 
     // Draw high-resolution version (base mipmap level 0)
-    drawMarker(ctx, baseSize, fillColor, outlineColor, beamColor, markerType, 0);
+    drawMarkerAtlasLevel(ctx, baseSize, 0);
 
     const texture = new THREE.CanvasTexture(canvas);
 
@@ -482,7 +663,7 @@ function createMarkerTexture(fillColor, outlineColor, beamColor, markerType) {
 
     while (currentSize >= 16) {
         const mipmapCanvas  = document.createElement('canvas');
-        mipmapCanvas.width  = currentSize;
+        mipmapCanvas.width  = currentSize * 2;
         mipmapCanvas.height = currentSize;
         const mipmapCtx     = mipmapCanvas.getContext('2d', { alpha: true, willReadFrequently: false });
 
@@ -496,7 +677,7 @@ function createMarkerTexture(fillColor, outlineColor, beamColor, markerType) {
         }
 
         // Pass mipmap level so drawMarker can adjust proportions
-        drawMarker(mipmapCtx, currentSize, fillColor, outlineColor, beamColor, markerType, mipmapLevel);
+        drawMarkerAtlasLevel(mipmapCtx, currentSize, mipmapLevel);
 
         mipmaps.push(mipmapCanvas);
 
@@ -530,33 +711,16 @@ function createMarkerTexture(fillColor, outlineColor, beamColor, markerType) {
 }
 
 function refreshAllMarkerColors() {
-    const spikeBeamCol = isDarkMode ? spikeOutlineColourObject : spikeColourObject;
-    const stimBeamCol  = isDarkMode ? stimOutlineColourObject : stimColourObject;
-
-    // Regenerate marker textures
-    spikeMarkerTexture = createMarkerTexture(
-        spikeColourObject.getStyle(),
-        spikeOutlineColourObject.getStyle(),
-        spikeBeamCol.getStyle(),
-        'spike'
-    );
-
-    stimMarkerTexture = createMarkerTexture(
-        stimColourObject.getStyle(),
-        stimOutlineColourObject.getStyle(),
-        stimBeamCol.getStyle(),
-        'stim'
-    );
+    const previousTexture = markerAtlasTexture;
+    markerAtlasTexture = createMarkerAtlasTexture();
+    for (const material of packedMarkerMaterials)
+        material.uniforms.markerAtlas.value = markerAtlasTexture;
+    previousTexture?.dispose();
 }
 
-const planeMaterialCache = new Array(measurementPlanes);
-planeMaterialCache.fill(null);
-
-// Shared waveform materials - one per plane depth (reduces draw call state changes)
-const sharedWaveformMaterials = new Array(measurementPlanes);
-sharedWaveformMaterials.fill(null);
-
 const maxFlashingSpikes = 32;
+const eventTextureWidth = maxFlashingSpikes + 1;
+const eventTextureRows = measurementPlanes * gridSize;
 
 const minTiltShiftStrength = paramToNumber('minTiltShiftStrength', 0, 10, 0, true);
 const maxTiltShiftStrength = paramToNumber('maxTiltShiftStrength', 0, 10, 3.0, true);
@@ -696,88 +860,227 @@ const tiltShiftShader = {
     fragmentShader: generateTiltShiftFragmentShader(currentQualitySettings.tiltShiftTaps)
 };
 
-// Custom shader materials for bloom effect
-// Row-batched vertex shader - uses per-vertex brightness attribute and electrode index
-const customVertexShader = `
-    uniform float opacity;
-    uniform float time;
-    uniform float depthFactor;
-    varying vec3 vColor;
-    varying vec2 vUv;
-    varying float vBrightness;
-    varying float vElectrodeU;  // Normalized x position within electrode (0-1)
-    varying float vElectrodeIdx; // Which electrode in the row (0-7)
-    varying float vChannelOpacity; // Per-channel opacity for focus dimming
+// One waveform draw covers every rendered channel and logical plane. Each
+// instance selects a channel/plane; the shared base geometry supplies one quad
+// per history sample. Min/max positions are built directly from RGBA16UI texels.
+// Plane position/fade/depth and channel brightness/focus are uniform arrays, so
+// frame animation and interaction do not rewrite waveform vertex attributes.
+const packedWaveformVertexShader = `
+    precision highp float;
+    precision highp int;
+    precision highp usampler2D;
 
-    attribute vec3 instanceColor;
-    attribute float vertexBrightness;
-    attribute float electrodeIndex;  // Which electrode this vertex belongs to
-    attribute float electrodeU;      // Normalized U within the electrode
-    attribute float channelOpacity;  // Per-electrode opacity (for focus dimming)
+    in vec3 position;
+    in float sampleIndex;
+    in vec4 instanceChannel;
+    in float instancePlane;
+
+    uniform mat4 projectionMatrix;
+    uniform mat4 viewMatrix;
+    uniform highp usampler2D historyTexture;
+    uniform int historySlotsPerRow;
+    uniform int planeHistorySlots[${measurementPlanes}];
+    uniform float planePositions[${measurementPlanes}];
+    uniform float planeOpacities[${measurementPlanes}];
+    uniform float planeDepths[${measurementPlanes}];
+    uniform float channelBrightness[${channelCount}];
+    uniform float channelFocus[${channelCount}];
+    uniform float waveformAngle;
+
+    flat out float vBrightness;
+    flat out float vElectrodeU;
+    flat out float vElectrodeIdx;
+    flat out float vChannelOpacity;
+    flat out float vPlaneOpacity;
+    flat out float vDepthFactor;
+    flat out int vEventRow;
+    flat out int vSampleValid;
 
     void main() {
-        vColor = instanceColor;
-        vUv = uv;
-        vBrightness = vertexBrightness;
-        vElectrodeU = electrodeU;
-        vElectrodeIdx = electrodeIndex;
-        vChannelOpacity = channelOpacity;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        int channel = int(instanceChannel.x + 0.5);
+        int textureRow = int(instanceChannel.y + 0.5);
+        int row = int(instanceChannel.z + 0.5);
+        int col = int(instanceChannel.w + 0.5);
+        int plane = int(instancePlane + 0.5);
+        int slot = planeHistorySlots[plane];
+        int slotColumn = slot % historySlotsPerRow;
+        int slotRow = slot / historySlotsPerRow;
+        int historySample = int(sampleIndex + 0.5);
+        uvec4 packedSample = texelFetch(
+            historyTexture,
+            ivec2(
+                slotColumn * ${textureWidth} + historySample,
+                slotRow * ${renderChannelCount} + textureRow
+            ),
+            0
+        );
+        bool valid = (packedSample.b & uint(${PACKED_ANALYSIS_FLAG_VALID})) != 0u;
+        vSampleValid = valid ? 1 : 0;
+
+        float valueMin = float(packedSample.r) / 65535.0;
+        float valueMax = float(packedSample.g) / 65535.0;
+        float yMin = valueMin * ${measurementHeight.toFixed(1)} - ${(measurementHeight / 2).toFixed(1)};
+        float yMax = valueMax * ${measurementHeight.toFixed(1)} - ${(measurementHeight / 2).toFixed(1)};
+        if (abs(yMax - yMin) < 0.5 && yMax != yMin) {
+            float mid = (yMin + yMax) / 4.0;
+            yMax = mid + 0.125;
+        }
+
+        float electrodeX = ${left.toFixed(8)} +
+            float(col) * ${(electrodeWidth + gapSizeX).toFixed(8)} +
+            ${halfElectrodeWidth.toFixed(8)};
+        float worldX = electrodeX + position.x * ${electrodeWidth.toFixed(8)} -
+            ${halfElectrodeWidth.toFixed(8)};
+        float localY = mix(yMin, yMax, position.y);
+        if (!valid) {
+            worldX = 0.0;
+            localY = 0.0;
+        }
+
+        float cosAngle = cos(waveformAngle);
+        float sinAngle = sin(waveformAngle);
+        float rowBaseZ = ${back.toFixed(8)} +
+            float(row) * ${(electrodeDepth + gapSizeZ).toFixed(8)} +
+            ${halfElectrodeDepth.toFixed(8)};
+        vec3 worldPosition = vec3(
+            worldX,
+            localY * cosAngle,
+            rowBaseZ + planePositions[plane] - localY * sinAngle
+        );
+
+        gl_Position = projectionMatrix * viewMatrix * vec4(worldPosition, 1.0);
+        vBrightness = channelBrightness[channel];
+        vElectrodeU = (float(historySample) + 0.5) / ${textureWidth.toFixed(1)};
+        vElectrodeIdx = float(col);
+        vChannelOpacity = channelFocus[channel];
+        vPlaneOpacity = planeOpacities[plane];
+        vDepthFactor = planeDepths[plane];
+        vEventRow = slot * ${gridSize} + row;
     }
 `;
 
-const customFragmentShader = `
-    uniform float opacity;
-    uniform float time;
-    uniform float depthFactor;
-    // Per-electrode spike flash data: xy = uv position, z = time, w = electrode index
-    uniform vec4 spikeData[${maxFlashingSpikes}];
-    uniform int activeSpikeCount;
+// Preserve the original depth tint and brightness flash, while reading localized
+// spike flashes from the event ring texture instead of per-material uniform arrays.
+const packedWaveformFragmentShader = `
+    precision highp float;
+    precision highp int;
 
-    varying vec3 vColor;
-    varying vec2 vUv;
-    varying float vBrightness;
-    varying float vElectrodeU;
-    varying float vElectrodeIdx;
-    varying float vChannelOpacity;
+    uniform sampler2D eventTexture;
+    uniform vec3 waveformColour;
+    uniform float time;
+
+    flat in float vBrightness;
+    flat in float vElectrodeU;
+    flat in float vElectrodeIdx;
+    flat in float vChannelOpacity;
+    flat in float vPlaneOpacity;
+    flat in float vDepthFactor;
+    flat in int vEventRow;
+    flat in int vSampleValid;
+
+    out vec4 outputColour;
 
     void main() {
-        vec3 baseColor = vColor;
+        if (vSampleValid == 0)
+            discard;
 
-        // Apply subtle cool tint for depth (subtle green shift)
         vec3 tintBase = vec3(0.0, 0.3, 0.0);
-        vec3 depthTint = mix(tintBase, vec3(1.0, 1.0, 1.0), depthFactor);
-
-        baseColor = baseColor * depthTint + (0.1 * tintBase * depthFactor);
+        vec3 depthTint = mix(tintBase, vec3(1.0), vDepthFactor);
+        vec3 baseColor = waveformColour * depthTint +
+            (0.1 * tintBase * vDepthFactor);
 
         float flashIntensity = max(vBrightness - 1.0, 0.0);
-        vec3 flashColor = vec3(1.0, 1.0, 1.0) * flashIntensity * 0.2 * depthFactor;
+        vec3 flashColor = vec3(1.0) * flashIntensity * 0.2 * vDepthFactor;
+        vec4 eventMeta = texelFetch(eventTexture, ivec2(0, vEventRow), 0);
+        int eventStart = int(eventMeta.r + 0.5);
+        int eventCount = int(eventMeta.g + 0.5);
 
-        // Accumulate effects from all active spikes (localized Gaussian flash)
         for (int i = 0; i < ${maxFlashingSpikes}; i++) {
-            if (i >= activeSpikeCount) break;
+            if (i >= eventCount) break;
+            int eventX = 1 + ((eventStart + i) % ${maxFlashingSpikes});
+            vec4 spike = texelFetch(eventTexture, ivec2(eventX, vEventRow), 0);
+            if (abs(vElectrodeIdx - spike.z) > 0.5) continue;
 
-            vec4 spike = spikeData[i];
-            float spikeElectrodeIdx = spike.w;
-
-            // Only apply flash if this fragment is on the same electrode as the spike
-            if (abs(vElectrodeIdx - spikeElectrodeIdx) > 0.5) continue;
-
-            float timeSinceSpike = time - spike.z;
+            float timeSinceSpike = time - spike.y;
             if (timeSinceSpike < 0.0 || timeSinceSpike > 2.0) continue;
 
-            // Gaussian centered on spike U position within the electrode
             float uvDiff = vElectrodeU - spike.x;
             float sigma = 0.0075;
             float gaussian = exp(-uvDiff * uvDiff / (2.0 * sigma * sigma));
             float timeDecay = exp(-timeSinceSpike * 16.0);
-            float intensity = gaussian * timeDecay * flashIntensity * depthFactor;
-
+            float intensity = gaussian * timeDecay * flashIntensity * vDepthFactor;
             flashColor += vec3(1.0, 0.94, 0.7) * intensity * 8.0;
         }
 
-        vec3 finalColor = baseColor + flashColor;
-        gl_FragColor = vec4(finalColor, opacity * vChannelOpacity);
+        outputColour = vec4(
+            baseColor + flashColor,
+            vPlaneOpacity * vChannelOpacity
+        );
+    }
+`;
+
+// Global marker instances carry physical history slots. The inverse slot mapping
+// keeps their marker attached to the correct moving logical plane after recycling.
+const packedMarkerVertexShader = `
+    precision highp float;
+    precision highp int;
+
+    in vec3 position;
+    in vec2 uv;
+    in vec4 eventData;
+
+    uniform mat4 projectionMatrix;
+    uniform mat4 viewMatrix;
+    uniform int historySlotPlanes[${measurementPlanes}];
+    uniform float planePositions[${measurementPlanes}];
+    uniform float markerOpacities[${measurementPlanes}];
+    uniform float waveformAngle;
+    uniform float markerAtlasColumn;
+
+    out vec2 vMarkerUv;
+    flat out float vMarkerOpacity;
+
+    void main() {
+        float historySample = eventData.x;
+        float row = eventData.y;
+        float col = eventData.z;
+        int slot = int(eventData.w + 0.5);
+        int plane = historySlotPlanes[slot];
+        float electrodeX = ${left.toFixed(8)} +
+            col * ${(electrodeWidth + gapSizeX).toFixed(8)} +
+            ${halfElectrodeWidth.toFixed(8)};
+        float centerX = electrodeX +
+            ((historySample + 0.5) / ${textureWidth.toFixed(1)}) * ${electrodeWidth.toFixed(8)} -
+            ${halfElectrodeWidth.toFixed(8)};
+        float localY = 3.0 + position.y;
+        float cosAngle = cos(waveformAngle);
+        float sinAngle = sin(waveformAngle);
+        float rowBaseZ = ${back.toFixed(8)} +
+            row * ${(electrodeDepth + gapSizeZ).toFixed(8)} +
+            ${halfElectrodeDepth.toFixed(8)};
+        vec3 worldPosition = vec3(
+            centerX + position.x,
+            localY * cosAngle,
+            rowBaseZ + planePositions[plane] - localY * sinAngle
+        );
+
+        gl_Position = projectionMatrix * viewMatrix * vec4(worldPosition, 1.0);
+        vMarkerUv = vec2((uv.x + markerAtlasColumn) * 0.5, uv.y);
+        vMarkerOpacity = markerOpacities[plane];
+    }
+`;
+
+const packedMarkerFragmentShader = `
+    precision highp float;
+
+    uniform sampler2D markerAtlas;
+    in vec2 vMarkerUv;
+    flat in float vMarkerOpacity;
+    out vec4 outputColour;
+
+    void main() {
+        vec4 marker = texture(markerAtlas, vMarkerUv);
+        outputColour = vec4(marker.rgb, marker.a * vMarkerOpacity);
     }
 `;
 
@@ -1077,41 +1380,19 @@ function applyChannelOpacity(focusedChannels) {
     const dimmedOpacity = 0.35;
     const fullOpacity = 1.0;
 
-    // Update waveform opacity
-    for (let rowIndex = 0; rowIndex < gridSize; rowIndex++) {
-        for (let colIndex = 0; colIndex < gridSize; colIndex++) {
-            const channel = rowColChannelLayout[rowIndex][colIndex];
-
-            // Skip disconnected channels
-            if (disconnectedChannels.has(channel)) continue;
-
-            const isFocused = focusedSet.has(channel);
-            const targetOpacity = isFocused ? fullOpacity : dimmedOpacity;
-
-            // Set opacity for all planes in this row
-            for (let planeIndex = 0; planeIndex < measurementPlanes; planeIndex++) {
-                const waveformPlane = rowWaveforms[rowIndex][planeIndex];
-
-                // Update channelOpacity attribute for all vertices of this electrode
-                const channelOpacityAttr = waveformPlane.geometry.attributes.channelOpacity.array;
-                const electrodeSegmentOffset = colIndex * textureWidth;
-
-                for (let seg = 0; seg < textureWidth; seg++) {
-                    const segmentIndex = electrodeSegmentOffset + seg;
-                    for (let v = 0; v < 4; v++) {
-                        const idx = segmentIndex * 4 + v;
-                        channelOpacityAttr[idx] = targetOpacity;
-                    }
-                }
-                waveformPlane.geometry.attributes.channelOpacity.needsUpdate = true;
-            }
-        }
-    }
+    for (const channel of renderChannels)
+        channelFocus[channel] = focusedSet.has(channel)
+            ? fullOpacity
+            : dimmedOpacity;
 }
 
 function start() {
     doRendererLayout();
     window.addEventListener('resize', doRendererLayout, false);
+    window.addEventListener('visualiser-layout-change', doRendererLayout, false);
+    if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', doRendererLayout, false);
+    }
     window.addEventListener('keydown', onKeyDown, false);
     window.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('mousedown', onMouseDown, false);
@@ -1141,12 +1422,15 @@ function start() {
             if (rendererElement.style.display === 'none' || rendererElement.hidden)
             {
                 stopAnimation();
+                bloomRenderer.setDebugVisible(false);
                 if (zoomControl)
                     zoomControl.style.display = 'none'; // Use display property to prevent animation
             }
             else
             {
+                bloomRenderer.setDebugVisible(true);
                 continueAnimation();
+                doRendererLayout();
                 if (zoomControl)
                     zoomControl.style.display = 'flex';
             }
@@ -1253,138 +1537,717 @@ function updateAdaptiveQuality(frameTimeMs) {
             previousSettings.maxAnisotropy !== currentQualitySettings.maxAnisotropy) {
             console.log(`Adaptive Quality: Regenerating marker textures (${previousSettings.markerTextureSize} -> ${currentQualitySettings.markerTextureSize})`);
             refreshAllMarkerColors();
-            setupPlaneMaterialCache();
         }
     }
 }
 
-function setupPlaneMaterialCache() {
-    if (planeMaterialCache[0] !== null) {
-        // Reset existing materials and update textures
-        for (let i = 0; i < measurementPlanes; i++) {
-            planeMaterialCache[i].stim.map = stimMarkerTexture;
-            planeMaterialCache[i].stim.needsUpdate = true;
-            planeMaterialCache[i].stim.opacity  = 1;
-            planeMaterialCache[i].stim.visible  = true;
-            planeMaterialCache[i].spike.map = spikeMarkerTexture;
-            planeMaterialCache[i].spike.needsUpdate = true;
-            planeMaterialCache[i].spike.opacity = 1;
-            planeMaterialCache[i].spike.visible = true;
+function createPackedDataTexture(data, width, height, format, type, internalFormat) {
+    const texture = new THREE.DataTexture(data, width, height, format, type);
+    texture.internalFormat = internalFormat;
+    texture.minFilter = THREE.NearestFilter;
+    texture.magFilter = THREE.NearestFilter;
+    texture.wrapS = THREE.ClampToEdgeWrapping;
+    texture.wrapT = THREE.ClampToEdgeWrapping;
+    texture.generateMipmaps = false;
+    texture.flipY = false;
+    texture.unpackAlignment = 1;
+    texture.needsUpdate = true;
+    return texture;
+}
 
-            // Reset shared waveform material uniforms
-            if (sharedWaveformMaterials[i] !== null) {
-                sharedWaveformMaterials[i].uniforms.opacity.value = 1.0;
-                sharedWaveformMaterials[i].uniforms.depthFactor.value = 1.0;
-            }
+// Dirty bounds are kept independently for both ping-pong textures. A CPU write
+// marks both copies dirty, and each copy clears its own range after upload.
+function createDirtyRanges(textureCount, rangeCount, cleanStart) {
+    const starts = [];
+    const ends = [];
+    for (let textureIndex = 0; textureIndex < textureCount; textureIndex++) {
+        starts.push(new Int32Array(rangeCount).fill(cleanStart));
+        ends.push(new Int32Array(rangeCount));
+    }
+    return { starts, ends };
+}
+
+// Allocate CPU storage, two history textures, and two event textures. Several
+// physical history slots may share a texture row. A slot is always a contiguous
+// `textureWidth` by `renderChannelCount` rectangle, which lets uploads remain
+// rectangular even when the complete history is tiled for GPU size limits.
+function initialisePackedTextureState() {
+    const maxTextureSize = renderer.capabilities.maxTextureSize;
+    const slotsPerRow = Math.min(
+        measurementPlanes,
+        Math.max(1, Math.floor(maxTextureSize / textureWidth))
+    );
+    const slotRowCount = Math.ceil(measurementPlanes / slotsPerRow);
+    const historyTextureWidth = textureWidth * slotsPerRow;
+    const historyTextureHeight = renderChannelCount * slotRowCount;
+    if (historyTextureHeight > maxTextureSize)
+        throw new Error(
+            `Packed history texture ${historyTextureWidth}x${historyTextureHeight} ` +
+            `exceeds GPU limit ${maxTextureSize}`
+        );
+
+    const historyData = new Uint16Array(
+        historyTextureWidth * historyTextureHeight * 4
+    );
+    const eventData = new Float32Array(eventTextureWidth * eventTextureRows * 4);
+
+    packedHistoryState = {
+        data: historyData, // Canonical CPU image shared by both GPU copies.
+        textures: [0, 1].map(() => createPackedDataTexture(
+            historyData,
+            historyTextureWidth,
+            historyTextureHeight,
+            THREE.RGBAIntegerFormat,
+            THREE.UnsignedShortType,
+            'RGBA16UI'
+        )),
+        currentTexture: 0, // Safe upload target and next render source.
+        width: historyTextureWidth,
+        height: historyTextureHeight,
+        slotsPerRow,
+        dirty: createDirtyRanges(2, measurementPlanes, textureWidth),
+        // Exact-sized staging buffers are cached by upload width. Some WebGL
+        // drivers use the backing array size when repacking texture rows, so an
+        // oversized buffer can make one channel block overwrite another.
+        stagingByWidth: new Map(),
+    };
+
+    packedEventState = {
+        data: eventData, // Metadata and payload rows for every slot/grid row.
+        textures: [0, 1].map(() => createPackedDataTexture(
+            eventData,
+            eventTextureWidth,
+            eventTextureRows,
+            THREE.RGBAFormat,
+            THREE.FloatType,
+            'RGBA32F'
+        )),
+        starts: new Uint8Array(eventTextureRows), // CPU ring start per row.
+        counts: new Uint8Array(eventTextureRows), // Live event count per row.
+        currentTexture: 0,
+        dirty: createDirtyRanges(2, eventTextureRows, eventTextureWidth),
+    };
+
+    // Create both ping-pong texture objects before the first live frame. The
+    // first marker can otherwise be the first frame that makes the renderer
+    // initialise one of these shared GPU resources.
+    for (const texture of packedHistoryState.textures)
+        renderer.initTexture(texture);
+    for (const texture of packedEventState.textures)
+        renderer.initTexture(texture);
+    renderer.resetState();
+}
+
+// Restore the initial one-to-one logical-plane and physical-slot mapping.
+function resetPlaneHistorySlotMapping() {
+    for (let plane = 0; plane < measurementPlanes; plane++) {
+        planeHistorySlots[plane] = plane;
+        historySlotPlanes[plane] = plane;
+    }
+}
+
+// `start` is inclusive and `end` is exclusive. Marking both textures is required
+// because the textures alternate between being sampled and being updated.
+function markPackedRangeDirty(state, rangeIndex, start, end) {
+    for (let textureIndex = 0; textureIndex < 2; textureIndex++) {
+        state.dirty.starts[textureIndex][rangeIndex] = Math.min(
+            state.dirty.starts[textureIndex][rangeIndex],
+            start
+        );
+        state.dirty.ends[textureIndex][rangeIndex] = Math.max(
+            state.dirty.ends[textureIndex][rangeIndex],
+            end
+        );
+    }
+}
+
+// The first texel in every event row is ring metadata. It is kept in the same
+// texture as event payloads so the fragment shader needs only one sampler.
+function setEventMetadata(eventRow) {
+    const metaOffset = eventRow * eventTextureWidth * 4;
+    packedEventState.data[metaOffset + 0] = packedEventState.starts[eventRow];
+    packedEventState.data[metaOffset + 1] = packedEventState.counts[eventRow];
+    markPackedRangeDirty(packedEventState, eventRow, 0, 1);
+}
+
+// Append a waveform flash to the fixed 32-entry FIFO for one slot and grid row.
+// When full, the oldest event is overwritten and the metadata start advances.
+function appendPackedFlashEvent(slot, row, col, sample, elapsedTime) {
+    const eventRow = slot * gridSize + row;
+    let start = packedEventState.starts[eventRow];
+    let count = packedEventState.counts[eventRow];
+
+    if (count === maxFlashingSpikes) {
+        start = (start + 1) % maxFlashingSpikes;
+        count--;
+    }
+
+    const eventIndex = (start + count) % maxFlashingSpikes;
+    const eventX = eventIndex + 1;
+    const offset = (eventRow * eventTextureWidth + eventX) * 4;
+    packedEventState.data[offset + 0] = (sample + 0.5) / textureWidth;
+    packedEventState.data[offset + 1] = elapsedTime;
+    packedEventState.data[offset + 2] = col;
+    packedEventState.data[offset + 3] = 1;
+    packedEventState.starts[eventRow] = start;
+    packedEventState.counts[eventRow] = count + 1;
+    setEventMetadata(eventRow);
+    markPackedRangeDirty(packedEventState, eventRow, eventX, eventX + 1);
+}
+
+// Expiry changes ring metadata only. Stale payload texels can remain because the
+// shader reads exactly `eventCount` records starting at `eventStart`.
+function expirePackedFlashEvents(elapsedTime) {
+    for (let eventRow = 0; eventRow < eventTextureRows; eventRow++) {
+        let start = packedEventState.starts[eventRow];
+        let count = packedEventState.counts[eventRow];
+        const originalCount = count;
+
+        while (count > 0) {
+            const eventOffset = (
+                eventRow * eventTextureWidth + 1 + start
+            ) * 4;
+            if (elapsedTime - packedEventState.data[eventOffset + 1] < 2.0)
+                break;
+            start = (start + 1) % maxFlashingSpikes;
+            count--;
         }
+
+        if (count !== originalCount) {
+            packedEventState.starts[eventRow] = start;
+            packedEventState.counts[eventRow] = count;
+            setEventMetadata(eventRow);
+        }
+    }
+}
+
+// Test an axis-aligned world-space box against one homogeneous clip plane. The
+// centre/extents form avoids allocating Box3, Plane, or Vector objects per test.
+// `clipWFactor` expands the side plane beyond normal NDC bounds when above 1.
+function packedBoundsOutsideClipPlane(
+    centerX,
+    centerY,
+    centerZ,
+    extentX,
+    extentY,
+    extentZ,
+    clipXFactor,
+    clipYFactor,
+    clipWFactor
+) {
+    const elements = packedCullClipMatrix.elements;
+    const planeX = clipXFactor * elements[0] +
+        clipYFactor * elements[1] + clipWFactor * elements[3];
+    const planeY = clipXFactor * elements[4] +
+        clipYFactor * elements[5] + clipWFactor * elements[7];
+    const planeZ = clipXFactor * elements[8] +
+        clipYFactor * elements[9] + clipWFactor * elements[11];
+    const planeW = clipXFactor * elements[12] +
+        clipYFactor * elements[13] + clipWFactor * elements[15];
+    const distance = planeX * centerX + planeY * centerY +
+        planeZ * centerZ + planeW;
+    const radius = Math.abs(planeX) * extentX +
+        Math.abs(planeY) * extentY + Math.abs(planeZ) * extentZ;
+    return distance + radius < 0;
+}
+
+// Deliberately test left, right, top, and bottom only. The MEA remains inside
+// the camera near/far range, so omitting those planes is safer and conservative.
+function packedBoundsIntersectCameraSides(
+    centerX,
+    centerY,
+    centerZ,
+    extentX,
+    extentY,
+    extentZ,
+    margin
+) {
+    const clipWFactor = 1 + margin;
+    return !packedBoundsOutsideClipPlane(
+        centerX, centerY, centerZ,
+        extentX, extentY, extentZ,
+        1, 0, clipWFactor
+    ) && !packedBoundsOutsideClipPlane(
+        centerX, centerY, centerZ,
+        extentX, extentY, extentZ,
+        -1, 0, clipWFactor
+    ) && !packedBoundsOutsideClipPlane(
+        centerX, centerY, centerZ,
+        extentX, extentY, extentZ,
+        0, 1, clipWFactor
+    ) && !packedBoundsOutsideClipPlane(
+        centerX, centerY, centerZ,
+        extentX, extentY, extentZ,
+        0, -1, clipWFactor
+    );
+}
+
+// Compact the immutable channel-plane instance list into the GPU-facing prefix.
+// Previously visible instances use the larger exit margin and therefore remain
+// present longer than previously hidden instances need to enter. Source order is
+// retained because the waveform material is transparent.
+function updatePackedInstanceVisibility(waveformAngle) {
+    if (!packedWaveformInstances || !packedWaveformMesh)
         return;
+
+    if (frustumCullingEnabled) {
+        camera.updateMatrixWorld();
+        packedCullClipMatrix.multiplyMatrices(
+            camera.projectionMatrix,
+            camera.matrixWorldInverse
+        );
     }
 
-    console.log('Initializing plane material cache');
+    const sourceChannels = packedWaveformInstances.sourceChannels;
+    const sourcePlanes = packedWaveformInstances.sourcePlanes;
+    const renderChannels = packedWaveformInstances.channelAttribute.array;
+    const renderPlanes = packedWaveformInstances.planeAttribute.array;
+    const previousVisibleCount = packedWaveformInstances.visibleCount;
+    // The shader can generate any value across the configured waveform height.
+    // Rotate that maximum range into Y/Z, then add enough padding for the 6x6
+    // marker quads and numerical error. Bounds never depend on current samples.
+    const heightExtent = measurementHeight / 2;
+    const extentX = halfElectrodeWidth + frustumCullWorldPadding;
+    const extentY = Math.abs(Math.cos(waveformAngle)) * heightExtent +
+        frustumCullWorldPadding;
+    const extentZ = Math.abs(Math.sin(waveformAngle)) * heightExtent +
+        frustumCullWorldPadding;
+    let visibleCount = 0;
+    let attributesChanged = false;
 
-    for (let i = 0; i < measurementPlanes; i++) {
-        const stimMaterial = new THREE.MeshBasicMaterial({
-            map        : stimMarkerTexture,
-            transparent: true,
-            opacity    : 0.85,
-            depthWrite : false,
-            side       : THREE.FrontSide,
-            blending   : THREE.CustomBlending,
-            blendSrc   : THREE.SrcAlphaFactor,
-            blendDst   : THREE.OneMinusSrcAlphaFactor,
-            blendSrcAlpha: THREE.OneFactor,
-            blendDstAlpha: THREE.OneFactor,
-        });
+    for (let sourceIndex = 0;
+        sourceIndex < packedWaveformInstances.count;
+        sourceIndex++
+    ) {
+        const sourceChannelOffset = sourceIndex * 4;
+        const channel = Math.round(sourceChannels[sourceChannelOffset]);
+        const row = Math.round(sourceChannels[sourceChannelOffset + 2]);
+        const col = Math.round(sourceChannels[sourceChannelOffset + 3]);
+        const plane = Math.round(sourcePlanes[sourceIndex]);
+        const visibilityIndex = plane * channelCount + channel;
+        let visible = true;
 
-        const spikeMaterial = new THREE.MeshBasicMaterial({
-            map        : spikeMarkerTexture,
-            transparent: true,
-            opacity    : 0.85,
-            depthWrite : false,
-            side       : THREE.FrontSide,
-            blending   : THREE.CustomBlending,
-            blendSrc   : THREE.SrcAlphaFactor,
-            blendDst   : THREE.OneMinusSrcAlphaFactor,
-            blendSrcAlpha: THREE.OneFactor,
-            blendDstAlpha: THREE.OneFactor,
-        });
+        if (frustumCullingEnabled) {
+            const centerX = left + col * (electrodeWidth + gapSizeX) +
+                halfElectrodeWidth;
+            const centerZ = back + row * (electrodeDepth + gapSizeZ) +
+                halfElectrodeDepth + planePositions[plane];
+            const margin = packedChannelPlaneVisibility[visibilityIndex]
+                ? frustumCullExitMargin
+                : frustumCullEnterMargin;
+            visible = packedBoundsIntersectCameraSides(
+                centerX,
+                0,
+                centerZ,
+                extentX,
+                extentY,
+                extentZ,
+                margin
+            );
+        }
 
-        planeMaterialCache[i] = {
-            stim : stimMaterial,
-            spike: spikeMaterial
-        };
+        packedChannelPlaneVisibility[visibilityIndex] = visible ? 1 : 0;
+        if (!visible)
+            continue;
 
-        // Create shared waveform material for this plane depth
-        // Initialize spike data array for uniforms
-        const spikeDataArray = new Array(maxFlashingSpikes).fill(null).map(() => new THREE.Vector4(0, 0, 0, -1));
+        const renderChannelOffset = visibleCount * 4;
+        for (let component = 0; component < 4; component++) {
+            const value = sourceChannels[sourceChannelOffset + component];
+            if (renderChannels[renderChannelOffset + component] !== value)
+                attributesChanged = true;
+            renderChannels[renderChannelOffset + component] = value;
+        }
+        if (renderPlanes[visibleCount] !== plane)
+            attributesChanged = true;
+        renderPlanes[visibleCount] = plane;
+        visibleCount++;
+    }
 
-        sharedWaveformMaterials[i] = new THREE.ShaderMaterial({
-            vertexShader: customVertexShader,
-            fragmentShader: customFragmentShader,
-            uniforms: {
-                opacity         : { value: 1.0 },
-                time            : { value: 0.0 },
-                depthFactor     : { value: 1.0 },
-                spikeData       : { value: spikeDataArray },
-                activeSpikeCount: { value: 0 },
-            },
-            transparent: true,
-            blending: THREE.NormalBlending,
-            depthWrite: false,
-        });
+    if (visibleCount !== previousVisibleCount)
+        attributesChanged = true;
+    packedWaveformInstances.visibleCount = visibleCount;
+    packedWaveformInstances.geometry.instanceCount = visibleCount;
+    packedWaveformMesh.visible = visibleCount > 0;
+
+    if (attributesChanged && visibleCount > 0) {
+        packedWaveformInstances.channelAttribute.addUpdateRange(
+            0,
+            visibleCount * 4
+        );
+        packedWaveformInstances.channelAttribute.needsUpdate = true;
+        packedWaveformInstances.planeAttribute.addUpdateRange(0, visibleCount);
+        packedWaveformInstances.planeAttribute.needsUpdate = true;
     }
 }
 
+// Marker `data` is the canonical event list. Do not append directly to the
+// render attribute because culled events must survive and reappear later.
+function appendPackedMarker(type, sample, row, col, slot) {
+    const buffer = packedMarkerBuffers[type];
+    if (!buffer || buffer.count >= buffer.capacity)
+        return;
+
+    const offset = buffer.count * 4;
+    buffer.data[offset + 0] = sample;
+    buffer.data[offset + 1] = row;
+    buffer.data[offset + 2] = col;
+    buffer.data[offset + 3] = slot;
+    buffer.count++;
+}
+
+// A physical slot owns its markers for exactly the lifetime of that history
+// slot. Stable compaction preserves the relative order of surviving markers.
+function removePackedMarkersForSlot(slot) {
+    for (const type of ['spike', 'stim']) {
+        const buffer = packedMarkerBuffers[type];
+        if (!buffer) continue;
+
+        const data = buffer.data;
+        let writeIndex = 0;
+        for (let readIndex = 0; readIndex < buffer.count; readIndex++) {
+            const readOffset = readIndex * 4;
+            if (Math.round(data[readOffset + 3]) === slot)
+                continue;
+            if (writeIndex !== readIndex)
+                data.copyWithin(writeIndex * 4, readOffset, readOffset + 4);
+            writeIndex++;
+        }
+
+        if (writeIndex !== buffer.count) {
+            buffer.count = writeIndex;
+        }
+    }
+}
+
+// Build the visible prefix of each marker attribute from its canonical list.
+// Visibility is shared with the waveform channel-plane bounds, which already
+// include marker padding. Only changed prefixes are uploaded to the GPU.
+function flushPackedMarkerBuffers() {
+    for (const type of ['spike', 'stim']) {
+        const buffer = packedMarkerBuffers[type];
+        const mesh = packedMarkerMeshes[type];
+        if (!buffer || !mesh) continue;
+
+        const renderData = buffer.attribute.array;
+        let visibleCount = 0;
+        let attributeChanged = false;
+        for (let readIndex = 0; readIndex < buffer.count; readIndex++) {
+            const readOffset = readIndex * 4;
+            const row = Math.round(buffer.data[readOffset + 1]);
+            const col = Math.round(buffer.data[readOffset + 2]);
+            const slot = Math.round(buffer.data[readOffset + 3]);
+            const plane = historySlotPlanes[slot];
+            const channel = rowColChannelLayout[row][col];
+            const visibilityIndex = plane * channelCount + channel;
+            if (!packedChannelPlaneVisibility[visibilityIndex])
+                continue;
+
+            const renderOffset = visibleCount * 4;
+            for (let component = 0; component < 4; component++) {
+                const value = buffer.data[readOffset + component];
+                if (renderData[renderOffset + component] !== value)
+                    attributeChanged = true;
+                renderData[renderOffset + component] = value;
+            }
+            visibleCount++;
+        }
+
+        if (visibleCount !== buffer.visibleCount)
+            attributeChanged = true;
+        buffer.visibleCount = visibleCount;
+        buffer.geometry.instanceCount = visibleCount;
+        mesh.visible = visibleCount > 0;
+        if (attributeChanged && visibleCount > 0) {
+            buffer.attribute.addUpdateRange(0, visibleCount * 4);
+            buffer.attribute.needsUpdate = true;
+        }
+    }
+}
+
+// Clear every resource owned by a recycled physical slot: waveform texels,
+// flash FIFO metadata, and persistent marker records.
+function clearPackedHistorySlot(slot) {
+    const slotColumn = slot % packedHistoryState.slotsPerRow;
+    const slotRow = Math.floor(slot / packedHistoryState.slotsPerRow);
+    const slotX = slotColumn * textureWidth;
+    const textureY = slotRow * renderChannelCount;
+    for (let textureRow = 0; textureRow < renderChannelCount; textureRow++) {
+        const start = (
+            (textureY + textureRow) * packedHistoryState.width + slotX
+        ) * 4;
+        packedHistoryState.data.fill(0, start, start + textureWidth * 4);
+    }
+    markPackedRangeDirty(packedHistoryState, slot, 0, textureWidth);
+
+    for (let row = 0; row < gridSize; row++) {
+        const eventRow = slot * gridSize + row;
+        packedEventState.starts[eventRow] = 0;
+        packedEventState.counts[eventRow] = 0;
+        setEventMetadata(eventRow);
+    }
+    removePackedMarkersForSlot(slot);
+}
+
+// Rotate logical-to-physical mappings instead of copying plane-sized texture
+// regions. The oldest physical slot is cleared and becomes the new front slot.
+function recyclePackedPlaneSlots(count) {
+    for (let cycle = 0; cycle < count; cycle++) {
+        const recycledSlot = planeHistorySlots[0];
+        planeHistorySlots.copyWithin(0, 1);
+        planeHistorySlots[measurementPlanes - 1] = recycledSlot;
+        clearPackedHistorySlot(recycledSlot);
+    }
+
+    for (let plane = 0; plane < measurementPlanes; plane++)
+        historySlotPlanes[planeHistorySlots[plane]] = plane;
+}
+
+// Convert channel-major packed analysis into the history texture layout.
+// Analysis samples are [minimum, maximum, flags, reserved] Uint16 values. The
+// packed texture retains physical channel numbers in instance metadata and
+// brightness/focus uniform arrays.
+function writePackedAnalysis(
+    operationCount,
+    analysisCount,
+    analysisStride,
+    analysisData,
+    elapsedTime
+) {
+    let analysisIndex = 0;
+
+    for (let operationIndex = 0; operationIndex < operationCount; operationIndex++) {
+        const plane = drawOperationPlanes[operationIndex];
+        const drawStart = drawOperationPositions[operationIndex];
+        const drawAmount = drawOperationAmounts[operationIndex];
+        const slot = planeHistorySlots[plane];
+        const slotColumn = slot % packedHistoryState.slotsPerRow;
+        const slotRow = Math.floor(slot / packedHistoryState.slotsPerRow);
+        const slotX = slotColumn * textureWidth;
+        const textureY = slotRow * renderChannelCount;
+        markPackedRangeDirty(
+            packedHistoryState,
+            slot,
+            drawStart,
+            drawStart + drawAmount
+        );
+
+        for (let drawOffset = 0; drawOffset < drawAmount; drawOffset++) {
+            const drawX = drawStart + drawOffset;
+            const sampleIndex = analysisIndex++;
+
+            for (let textureRow = 0; textureRow < renderChannelCount; textureRow++) {
+                const channel = renderChannels[textureRow];
+                const destination = (
+                    (textureY + textureRow) * packedHistoryState.width +
+                    slotX + drawX
+                ) * 4;
+
+                if (sampleIndex >= analysisCount) {
+                    packedHistoryState.data.fill(0, destination, destination + 4);
+                    continue;
+                }
+
+                const source = ((channel * analysisStride) + sampleIndex) * 4;
+                const flags = analysisData[source + 2];
+                packedHistoryState.data[destination + 0] = analysisData[source + 0];
+                packedHistoryState.data[destination + 1] = analysisData[source + 1];
+                packedHistoryState.data[destination + 2] = flags;
+                packedHistoryState.data[destination + 3] = 0;
+
+                if (!(flags & (PACKED_ANALYSIS_FLAG_SPIKE | PACKED_ANALYSIS_FLAG_STIM)))
+                    continue;
+
+                const row = channelRows[channel];
+                const col = channelCols[channel];
+                if (flags & PACKED_ANALYSIS_FLAG_SPIKE) {
+                    appendPackedMarker('spike', drawX, row, col, slot);
+                    appendPackedFlashEvent(slot, row, col, drawX, elapsedTime);
+                    channelBrightness[channel] = flashBrightness;
+                }
+                if (flags & PACKED_ANALYSIS_FLAG_STIM)
+                    appendPackedMarker('stim', drawX, row, col, slot);
+            }
+        }
+    }
+}
+
+function uploadPackedTextures() {
+    if (!packedHistoryState || !packedEventState)
+        return;
+
+    // The current ping-pong texture was not sampled last frame. Upload one tight
+    // rectangle per changed physical slot. Raw texSubImage2D avoids a full
+    // DataTexture upload and avoids one upload per channel row. The staging array
+    // repacks strided CPU rows into the contiguous rectangle WebGL expects.
+    // Reset Three.js state afterwards because raw GL bindings bypass its cache.
+    // This follows the synchronization design in activity-webgl-renderer.mjs.
+    const textureIndex = packedHistoryState.currentTexture;
+    const historyStarts = packedHistoryState.dirty.starts[textureIndex];
+    const historyEnds = packedHistoryState.dirty.ends[textureIndex];
+    const eventStarts = packedEventState.dirty.starts[textureIndex];
+    const eventEnds = packedEventState.dirty.ends[textureIndex];
+    let hasPendingUpload = false;
+    for (let slot = 0; slot < measurementPlanes && !hasPendingUpload; slot++)
+        hasPendingUpload = historyEnds[slot] > historyStarts[slot];
+    for (let eventRow = 0; eventRow < eventTextureRows && !hasPendingUpload; eventRow++)
+        hasPendingUpload = eventEnds[eventRow] > eventStarts[eventRow];
+    if (!hasPendingUpload)
+        return;
+
+    const glContext = renderer.getContext();
+
+    const historyTexture = packedHistoryState.textures[textureIndex];
+    renderer.initTexture(historyTexture);
+    const historyHandle = renderer.properties.get(historyTexture).__webglTexture;
+    glContext.activeTexture(glContext.TEXTURE0);
+    glContext.bindTexture(glContext.TEXTURE_2D, historyHandle);
+    glContext.pixelStorei(glContext.UNPACK_ALIGNMENT, 1);
+    glContext.pixelStorei(glContext.UNPACK_ROW_LENGTH, 0);
+    glContext.pixelStorei(glContext.UNPACK_SKIP_PIXELS, 0);
+    glContext.pixelStorei(glContext.UNPACK_SKIP_ROWS, 0);
+
+    for (let slot = 0; slot < measurementPlanes; slot++) {
+        const start = historyStarts[slot];
+        const end = historyEnds[slot];
+        if (end <= start) continue;
+
+        const width = end - start;
+        const valueCount = width * 4;
+        let staging = packedHistoryState.stagingByWidth.get(width);
+        if (!staging) {
+            staging = new Uint16Array(valueCount * renderChannelCount);
+            packedHistoryState.stagingByWidth.set(width, staging);
+        }
+        const slotColumn = slot % packedHistoryState.slotsPerRow;
+        const slotRow = Math.floor(slot / packedHistoryState.slotsPerRow);
+        const slotX = slotColumn * textureWidth;
+        const textureY = slotRow * renderChannelCount;
+        for (let textureRow = 0; textureRow < renderChannelCount; textureRow++) {
+            const source = (
+                (textureY + textureRow) * packedHistoryState.width +
+                slotX + start
+            ) * 4;
+            staging.set(
+                packedHistoryState.data.subarray(source, source + valueCount),
+                textureRow * valueCount
+            );
+        }
+
+        glContext.texSubImage2D(
+            glContext.TEXTURE_2D,
+            0,
+            slotX + start,
+            textureY,
+            width,
+            renderChannelCount,
+            glContext.RGBA_INTEGER,
+            glContext.UNSIGNED_SHORT,
+            staging
+        );
+        historyStarts[slot] = textureWidth;
+        historyEnds[slot] = 0;
+    }
+
+    const eventTexture = packedEventState.textures[textureIndex];
+    renderer.initTexture(eventTexture);
+    const eventHandle = renderer.properties.get(eventTexture).__webglTexture;
+    glContext.bindTexture(glContext.TEXTURE_2D, eventHandle);
+
+    for (let eventRow = 0; eventRow < eventTextureRows; eventRow++) {
+        const start = eventStarts[eventRow];
+        const end = eventEnds[eventRow];
+        if (end <= start) continue;
+        const eventData = packedEventState.data.subarray(
+            (eventRow * eventTextureWidth + start) * 4,
+            (eventRow * eventTextureWidth + end) * 4
+        );
+        glContext.texSubImage2D(
+            glContext.TEXTURE_2D,
+            0,
+            start,
+            eventRow,
+            end - start,
+            1,
+            glContext.RGBA,
+            glContext.FLOAT,
+            eventData
+        );
+        eventStarts[eventRow] = eventTextureWidth;
+        eventEnds[eventRow] = 0;
+    }
+
+    renderer.resetState();
+}
+
+// Complete all CPU-side preparation before a render: expire events, compact
+// visible instances, select the safe texture pair, update dynamic uniforms, and
+// upload dirty rectangles. This is also the ordering contract for marker culling.
+function preparePackedSceneForRender(waveformAngle, elapsedTime) {
+    expirePackedFlashEvents(elapsedTime);
+    updatePackedInstanceVisibility(waveformAngle);
+    flushPackedMarkerBuffers();
+
+    const textureIndex = packedHistoryState.currentTexture;
+    packedWaveformMaterial.uniforms.historyTexture.value =
+        packedHistoryState.textures[textureIndex];
+    packedWaveformMaterial.uniforms.eventTexture.value =
+        packedEventState.textures[textureIndex];
+    packedWaveformMaterial.uniforms.waveformAngle.value = waveformAngle;
+    packedWaveformMaterial.uniforms.time.value = elapsedTime;
+    for (const material of packedMarkerMaterials)
+        material.uniforms.waveformAngle.value = waveformAngle;
+
+    uploadPackedTextures();
+}
+
+// Flip only after all scene and post-processing passes have finished sampling
+// the current texture. The new index is safe for CPU-to-GPU updates next frame.
+function finishPackedTextureFrame() {
+    packedHistoryState.currentTexture ^= 1;
+    packedEventState.currentTexture = packedHistoryState.currentTexture;
+}
+
+// Reset CPU and GPU-visible packed state after resume or timeline restart. Full
+// texture uploads are acceptable here because this is an exceptional path and
+// guarantees that neither ping-pong copy can expose history from before reset.
 function clearGeometries() {
-    // Clear row-level waveform geometries
-    for (let rowIndex = 0; rowIndex < gridSize; rowIndex++) {
-        if (!rowWaveforms[rowIndex]) continue;
-
-        for (let planeIndex = 0; planeIndex < measurementPlanes; planeIndex++) {
-            const rowPlane = rowWaveforms[rowIndex][planeIndex];
-            if (!rowPlane) continue;
-
-            // Reset all positions to zero
-            const positions = rowPlane.geometry.attributes.position.array;
-            positions.fill(0);
-            rowPlane.geometry.attributes.position.needsUpdate = true;
-
-            // Reset brightness attribute
-            const brightness = rowPlane.geometry.attributes.vertexBrightness.array;
-            brightness.fill(1.0);
-            rowPlane.geometry.attributes.vertexBrightness.needsUpdate = true;
-
-            // Reset material uniforms
-            if (rowPlane.material) {
-                rowPlane.material.uniforms.opacity.value = 1.0;
-                rowPlane.material.uniforms.depthFactor.value = 1.0;
-                rowPlane.material.uniforms.activeSpikeCount.value = 0;
-            }
-
-            // Clear spike data
-            if (rowPlane.spikes) {
-                rowPlane.spikes = [];
-            }
-        }
-    }
-
-    // Reset channel brightness
     channelBrightness.fill(1.0);
+    resetPlaneHistorySlotMapping();
 
-    // Clear row-level marker instance counts
-    for (let rowIndex = 0; rowIndex < gridSize; rowIndex++) {
-        if (!rowMarkers[rowIndex]) continue;
-
-        for (let planeIndex = 0; planeIndex < measurementPlanes; planeIndex++) {
-            const rowPlane = rowMarkers[rowIndex][planeIndex];
-            rowPlane.instancedMeshes.spike.count = 0;
-            rowPlane.instancedMeshes.spike.instanceMatrix.needsUpdate = true;
-            rowPlane.instancedMeshes.stim.count = 0;
-            rowPlane.instancedMeshes.stim.instanceMatrix.needsUpdate = true;
+    if (packedHistoryState) {
+        packedHistoryState.data.fill(0);
+        packedHistoryState.currentTexture = 0;
+        for (const texture of packedHistoryState.textures)
+            texture.needsUpdate = true;
+        for (let textureIndex = 0; textureIndex < 2; textureIndex++) {
+            packedHistoryState.dirty.starts[textureIndex].fill(textureWidth);
+            packedHistoryState.dirty.ends[textureIndex].fill(0);
         }
     }
 
-    setupPlaneMaterialCache();
+    if (packedEventState) {
+        packedEventState.data.fill(0);
+        packedEventState.starts.fill(0);
+        packedEventState.counts.fill(0);
+        packedEventState.currentTexture = 0;
+        for (const texture of packedEventState.textures)
+            texture.needsUpdate = true;
+        for (let textureIndex = 0; textureIndex < 2; textureIndex++) {
+            packedEventState.dirty.starts[textureIndex].fill(eventTextureWidth);
+            packedEventState.dirty.ends[textureIndex].fill(0);
+        }
+    }
+
+    for (const type of ['spike', 'stim']) {
+        const buffer = packedMarkerBuffers[type];
+        const mesh = packedMarkerMeshes[type];
+        if (buffer) {
+            buffer.count = 0;
+            buffer.visibleCount = 0;
+            buffer.geometry.instanceCount = 0;
+        }
+        if (mesh) mesh.visible = false;
+    }
 }
 
 function setBloomStrength(newStrength) {
@@ -1414,7 +2277,7 @@ function stopAnimation() {
     bloomRenderer.render();
 }
 
-function onRendererMouseClick(event) {
+async function onRendererMouseClick(event) {
     event.preventDefault();
 
     const rect = renderer.domElement.getBoundingClientRect();
@@ -1435,17 +2298,71 @@ function onRendererMouseClick(event) {
         isStimulationEnabled = clickToStimulateChannel.checked;
 
     if (isStimulationEnabled && intersects.length > 0) {
-        stimulate(intersects[0].object.userData.channel);
+        let message;
+        try
+        {
+            message = await stimulate(intersects[0].object.userData.channel);
+        }
+        catch (e)
+        {
+            console.error('Stimulation error:', e);
+            return;
+        }
+
+        if (!message.success) {
+            let friendlyMessage;
+            if (message.message.includes("already deferred"))
+                friendlyMessage = `${isMobile ? 'Tap' : 'Click'} to Stimulate is limited to 6 stims per second`;
+            else if (message.message.includes("deferred"))
+                // Can ignore deferred message as stim will still happen.
+                return;
+            else if (message.message.includes("take control"))
+                friendlyMessage = "An application or notebook is using the system. Please stop active processes and try again";
+            else
+                friendlyMessage = `Stimulation failed with the following message: ${message.message}`;
+            showSnackbar(friendlyMessage);
+            console.warn('Stimulation failed:', message.message);
+        }
     }
 }
 
-function handlePinchZoom(event) {
-    event.preventDefault();
+function enterFreeCameraMode() {
+    isFreeCameraMode = true;
+    if (zoomedElectrode) {
+        const electrodeWorldPos = new THREE.Vector3();
+        zoomedElectrode.getWorldPosition(electrodeWorldPos);
+        freeCameraPosition = { x: electrodeWorldPos.x, z: electrodeWorldPos.z };
+    } else {
+        freeCameraPosition = {
+            x: camera.position.x - zoomLevels.current.pos.x,
+            z: camera.position.z - zoomLevels.current.pos.z
+        };
+    }
+    zoomedElectrode = null;
+    zoomedElectrodeGridPos = null;
+}
 
+function applyFreeCameraPan(deltaX, deltaZ) {
+    freeCameraPosition.x = Math.max(-gridHalfWidth, Math.min(gridHalfWidth, freeCameraPosition.x + deltaX));
+    freeCameraPosition.z = Math.max(-gridHalfDepth, Math.min(gridHalfDepth, freeCameraPosition.z + deltaZ));
+    camera.position.x = freeCameraPosition.x + zoomLevels.current.pos.x;
+    camera.position.y = zoomLevels.current.pos.y;
+    camera.position.z = freeCameraPosition.z + zoomLevels.current.pos.z;
+    camera.lookAt(
+        freeCameraPosition.x + zoomLevels.current.lookAt.x,
+        zoomLevels.current.lookAt.y,
+        freeCameraPosition.z + zoomLevels.current.lookAt.z
+    );
+    if (mousePos !== null) {
+        updateTooltipAndOutline(mousePos.x, mousePos.y);
+    }
+}
+
+function handlePinchZoom(clientX, clientY, deltaY) {
     // If currently not zoomed in
     if (zoomedElectrode === null && !isFreeCameraMode) {
         // If deltaY is < 0, we zoom in by doing the same thing as a right click
-        if (event.deltaY < 0) {
+        if (deltaY < 0) {
 
             zoomedElectrode        = null;
             zoomedElectrodeGridPos = null;
@@ -1469,11 +2386,11 @@ function handlePinchZoom(event) {
     const zoomSlider = document.getElementById('zoom-slider');
     const currentSliderValue = zoomSlider ? parseFloat(zoomSlider.value) : (currentZoom * 100);
 
-    // Get mouse position in world space at current zoom level
+    // Get pointer position in world space at current zoom level
     const rect = renderer.domElement.getBoundingClientRect();
 
-    mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-    mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+    mouse.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    mouse.y = -((clientY - rect.top) / rect.height) * 2 + 1;
 
     raycaster.setFromCamera(mouse, camera);
     camera.updateMatrixWorld();
@@ -1484,15 +2401,13 @@ function handlePinchZoom(event) {
     raycaster.ray.intersectPlane(new THREE.Plane(planeNormal, 0), targetPoint);
 
     // If the slider is at the minimum, and deltaY is > 0, we zoom out by doing the same thing as a right click
-    if (currentSliderValue <= 0 && event.deltaY > 0) {
+    if (currentSliderValue <= 0 && deltaY > 0) {
         zoomOutToDefaultView();
         return;
     }
 
-    // Calculate zoom delta from this event's deltaY
-    // Negative deltaY = zoom in (pinch out), positive = zoom out (pinch in)
-    const sensitivityScale = 1.0;
-    const sliderDelta      = -event.deltaY * sensitivityScale;
+    // Negative deltaY = zoom in (spread/pinch-out), positive = zoom out (pinch-in)
+    const sliderDelta = -deltaY;
 
     // Calculate new slider value by adding delta to current value
     let newSliderValue = currentSliderValue + sliderDelta;
@@ -1542,7 +2457,8 @@ function handlePinchZoom(event) {
 function onWheel(event) {
     // Handle pinch-to-zoom gestures (ctrlKey is true for those)
     if (event.ctrlKey) {
-        handlePinchZoom(event);
+        event.preventDefault();
+        handlePinchZoom(event.clientX, event.clientY, event.deltaY);
         return;
     }
 
@@ -1572,59 +2488,13 @@ function onWheel(event) {
 
     // Switch to free camera mode on first trackpad movement
     if (!isFreeCameraMode) {
-        isFreeCameraMode = true;
-        // Initialize free camera position from current electrode or camera position
-        if (zoomedElectrode) {
-            const electrodeWorldPos = new THREE.Vector3();
-            zoomedElectrode.getWorldPosition(electrodeWorldPos);
-            freeCameraPosition = {
-                x: electrodeWorldPos.x,
-                z: electrodeWorldPos.z
-            };
-        } else {
-            freeCameraPosition = {
-                x: camera.position.x - zoomLevels.current.pos.x,
-                z: camera.position.z - zoomLevels.current.pos.z
-            };
-        }
-        zoomedElectrode = null;
-        zoomedElectrodeGridPos = null;
+        enterFreeCameraMode();
     }
 
     // Calculate movement scale (pixels of delta to world units)
     const movementScale = 0.15; // Adjust this for sensitivity
 
-    // Update free camera position
-    freeCameraPosition.x += wheelDeltaX * movementScale;
-    freeCameraPosition.z += wheelDeltaY * movementScale;
-
-    // Clamp to grid boundaries
-    freeCameraPosition.x = Math.max(-gridHalfWidth, Math.min(gridHalfWidth, freeCameraPosition.x));
-    freeCameraPosition.z = Math.max(-gridHalfDepth, Math.min(gridHalfDepth, freeCameraPosition.z));
-
-    // Calculate new camera position
-    const newCameraPos = {
-        x: freeCameraPosition.x + zoomLevels.current.pos.x,
-        y: zoomLevels.current.pos.y,
-        z: freeCameraPosition.z + zoomLevels.current.pos.z
-    };
-
-    const newLookAt = {
-        x: freeCameraPosition.x + zoomLevels.current.lookAt.x,
-        y: zoomLevels.current.lookAt.y,
-        z: freeCameraPosition.z + zoomLevels.current.lookAt.z
-    };
-
-    // Smoothly move camera (no animation, just update directly for responsiveness)
-    camera.position.x = newCameraPos.x;
-    camera.position.y = newCameraPos.y;
-    camera.position.z = newCameraPos.z;
-    camera.lookAt(newLookAt.x, newLookAt.y, newLookAt.z);
-
-    // Update tooltip if hovering
-    if (mousePos !== null) {
-        updateTooltipAndOutline(mousePos.x, mousePos.y);
-    }
+    applyFreeCameraPan(wheelDeltaX * movementScale, wheelDeltaY * movementScale);
 
     lastNavigationTime = now;
 
@@ -1669,59 +2539,14 @@ function onMouseMove(event) {
 
     // Switch to free camera mode on first drag movement (same as trackpad)
     if (!isFreeCameraMode) {
-        isFreeCameraMode = true;
-        // Initialize free camera position from current electrode or camera position
-        if (zoomedElectrode) {
-            const electrodeWorldPos = new THREE.Vector3();
-            zoomedElectrode.getWorldPosition(electrodeWorldPos);
-            freeCameraPosition = {
-                x: electrodeWorldPos.x,
-                z: electrodeWorldPos.z
-            };
-        } else {
-            freeCameraPosition = {
-                x: camera.position.x - zoomLevels.current.pos.x,
-                z: camera.position.z - zoomLevels.current.pos.z
-            };
-        }
-        zoomedElectrode = null;
-        zoomedElectrodeGridPos = null;
+        enterFreeCameraMode();
     }
 
     // Calculate movement scale (same as trackpad scrolling)
     const movementScale = 0.15;
 
-    // Update free camera position (note: inverted to feel like dragging the view)
-    freeCameraPosition.x -= deltaX * movementScale;
-    freeCameraPosition.z -= deltaY * movementScale;
-
-    // Clamp to grid boundaries
-    freeCameraPosition.x = Math.max(-gridHalfWidth, Math.min(gridHalfWidth, freeCameraPosition.x));
-    freeCameraPosition.z = Math.max(-gridHalfDepth, Math.min(gridHalfDepth, freeCameraPosition.z));
-
-    // Calculate new camera position
-    const newCameraPos = {
-        x: freeCameraPosition.x + zoomLevels.current.pos.x,
-        y: zoomLevels.current.pos.y,
-        z: freeCameraPosition.z + zoomLevels.current.pos.z
-    };
-
-    const newLookAt = {
-        x: freeCameraPosition.x + zoomLevels.current.lookAt.x,
-        y: zoomLevels.current.lookAt.y,
-        z: freeCameraPosition.z + zoomLevels.current.lookAt.z
-    };
-
-    // Update camera position directly for responsiveness
-    camera.position.x = newCameraPos.x;
-    camera.position.y = newCameraPos.y;
-    camera.position.z = newCameraPos.z;
-    camera.lookAt(newLookAt.x, newLookAt.y, newLookAt.z);
-
-    // Update tooltip if hovering
-    if (mousePos !== null) {
-        updateTooltipAndOutline(mousePos.x, mousePos.y);
-    }
+    // Inverted to feel like dragging the view
+    applyFreeCameraPan(-deltaX * movementScale, -deltaY * movementScale);
 }
 
 function onMouseUp(event) {
@@ -1731,6 +2556,90 @@ function onMouseUp(event) {
     if (isMiddleClickDragging) {
         isMiddleClickDragging = false;
         renderer.domElement.style.cursor = '';
+    }
+}
+
+function getTouchCentroid(touches) {
+    let x = 0, y = 0;
+    for (const t of touches) { x += t.clientX; y += t.clientY; }
+    return { x: x / touches.length, y: y / touches.length };
+}
+
+function getTouchDistance(touches) {
+    const dx = touches[0].clientX - touches[1].clientX;
+    const dy = touches[0].clientY - touches[1].clientY;
+    return Math.sqrt(dx * dx + dy * dy);
+}
+
+function onTouchStart(event) {
+    activeTouches = Array.from(event.touches);
+    if (activeTouches.length === 1) {
+        // Single finger: prepare for pan (only when already zoomed in)
+        if (zoomedElectrode === null && !isFreeCameraMode) return;
+        lastTouchCentroid = getTouchCentroid(activeTouches);
+        lastTouchDistance = null;
+    } else if (activeTouches.length === 2) {
+        // Two fingers: prepare for pinch-zoom and pan
+        lastTouchCentroid = getTouchCentroid(activeTouches);
+        lastTouchDistance = getTouchDistance(activeTouches);
+    }
+}
+
+function onTouchMove(event) {
+    event.preventDefault();
+
+    const touches = Array.from(event.touches);
+
+    if (touches.length === 1 && lastTouchCentroid !== null) {
+        // Single-finger pan (same behaviour as middle-click drag)
+        if (zoomedElectrode === null && !isFreeCameraMode) return;
+
+        const centroid = getTouchCentroid(touches);
+        const deltaX = centroid.x - lastTouchCentroid.x;
+        const deltaY = centroid.y - lastTouchCentroid.y;
+        lastTouchCentroid = centroid;
+
+        if (deltaX === 0 && deltaY === 0) return;
+
+        if (!isFreeCameraMode) enterFreeCameraMode();
+
+        applyFreeCameraPan(-deltaX * 0.15, -deltaY * 0.15);
+
+    } else if (touches.length === 2) {
+        const centroid = getTouchCentroid(touches);
+        const distance = getTouchDistance(touches);
+
+        if (lastTouchCentroid !== null && lastTouchDistance !== null) {
+            // Pan: move camera with centroid (two-finger scroll)
+            const deltaX = centroid.x - lastTouchCentroid.x;
+            const deltaY = centroid.y - lastTouchCentroid.y;
+            if ((deltaX !== 0 || deltaY !== 0) && (zoomedElectrode !== null || isFreeCameraMode)) {
+                if (!isFreeCameraMode) enterFreeCameraMode();
+                applyFreeCameraPan(-deltaX * 0.15, -deltaY * 0.15);
+            }
+
+            // Pinch zoom: distance change → deltaY equivalent for handlePinchZoom
+            // positive distanceDelta = fingers moved closer = zoom out (positive deltaY)
+            const distanceDelta = lastTouchDistance - distance;
+            if (Math.abs(distanceDelta) > 0.5) {
+                handlePinchZoom(centroid.x, centroid.y, distanceDelta * 0.3);
+            }
+        }
+
+        lastTouchCentroid = centroid;
+        lastTouchDistance = distance;
+    }
+}
+
+function onTouchEnd(event) {
+    activeTouches = Array.from(event.touches);
+    if (activeTouches.length === 0) {
+        lastTouchCentroid = null;
+        lastTouchDistance = null;
+    } else if (activeTouches.length === 1) {
+        // Re-initialise for continuing single-finger pan after lifting one finger
+        lastTouchCentroid = getTouchCentroid(activeTouches);
+        lastTouchDistance = null;
     }
 }
 
@@ -2199,165 +3108,221 @@ function resetMeaPlanePositions() {
     drawPos = 0;
 }
 
-function createMea() {
-    setupPlaneMaterialCache();
+// Compile and bind both marker pipelines before the first event can make a
+// marker mesh visible. Keeping the warm-up instance fully transparent avoids
+// changing the initial image while still exercising the same VAO and attribute
+// setup as a real marker.
+function prewarmPackedRenderer() {
+    markerPlaneOpacities.fill(0);
 
-    // Max instances per row = textureWidth * gridSize (all electrodes in the row)
-    const maxInstancesPerRow = textureWidth * gridSize;
-
-    // Total segments per row = textureWidth * gridSize (all electrodes)
-    const segmentsPerRow = textureWidth * gridSize;
-    const verticesPerSegment = 4;
-
-    // Create row-level marker containers and waveform geometries
-    for (let rowIndex = 0; rowIndex < gridSize; rowIndex++) {
-        const rowMarkerPlanes = [];
-        const rowWaveformPlanes = [];
-
-        // Calculate row's base Z position
-        const rowBaseZ = back + (rowIndex * (electrodeDepth + gapSizeZ)) + (halfElectrodeDepth);
-
-        for (let planeIndex = 0; planeIndex < measurementPlanes; planeIndex++) {
-            // === MARKER INSTANCED MESHES (unchanged) ===
-            const markerSize = 6.0;
-            const markerGeometry = new THREE.PlaneGeometry(markerSize, markerSize);
-
-            const instancedMeshes = {
-                spike: new THREE.InstancedMesh(markerGeometry, planeMaterialCache[planeIndex].spike, maxInstancesPerRow),
-                stim : new THREE.InstancedMesh(markerGeometry, planeMaterialCache[planeIndex].stim, maxInstancesPerRow)
-            };
-
-            instancedMeshes.spike.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 500);
-            instancedMeshes.stim.boundingSphere  = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 500);
-
-            instancedMeshes.spike.frustumCulled = true;
-            instancedMeshes.stim.frustumCulled  = true;
-
-            const planeBaseOrder = planeIndex * 1000 + rowIndex * 100000;
-            const spikeOrder = planeBaseOrder + 100;
-            const stimOrder = planeBaseOrder + 200;
-
-            instancedMeshes.spike.renderOrder = spikeOrder;
-            instancedMeshes.spike.count = 0;
-            instancedMeshes.spike.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-
-            instancedMeshes.stim.renderOrder = stimOrder;
-            instancedMeshes.stim.count = 0;
-            instancedMeshes.stim.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-
-            const markerContainer = new THREE.Object3D();
-            markerContainer.add(instancedMeshes.spike);
-            markerContainer.add(instancedMeshes.stim);
-            scene.add(markerContainer);
-
-            rowMarkerPlanes[planeIndex] = {
-                container: markerContainer,
-                instancedMeshes
-            };
-
-            // === ROW-LEVEL MERGED WAVEFORM GEOMETRY ===
-            // Create a single geometry for all electrodes in this row at this plane depth
-            const positions          = new Float32Array(segmentsPerRow * verticesPerSegment * 3);
-            const colors             = new Float32Array(segmentsPerRow * verticesPerSegment * 3);
-            const uvs                = new Float32Array(segmentsPerRow * verticesPerSegment * 2);
-            const brightness         = new Float32Array(segmentsPerRow * verticesPerSegment);      // Per-vertex brightness
-            const electrodeIdx       = new Float32Array(segmentsPerRow * verticesPerSegment);      // Which electrode (0-7)
-            const electrodeU         = new Float32Array(segmentsPerRow * verticesPerSegment);      // U position within electrode (0-1)
-            const channelOpacityAttr = new Float32Array(segmentsPerRow * verticesPerSegment);      // Per-electrode opacity
-            brightness.fill(1.0);
-            channelOpacityAttr.fill(1.0);
-
-            // Pre-populate electrode index and U for each vertex
-            for (let colIdx = 0; colIdx < gridSize; colIdx++) {
-                for (let seg = 0; seg < textureWidth; seg++) {
-                    const segmentIndex = colIdx * textureWidth + seg;
-                    const uValue = (seg + 0.5) / textureWidth;  // Center of segment
-                    for (let v = 0; v < 4; v++) {
-                        const idx = segmentIndex * 4 + v;
-                        electrodeIdx[idx] = colIdx;
-                        electrodeU[idx] = uValue;
-                        channelOpacityAttr[idx] = 1.0;
-                    }
-                }
-            }
-
-            // Create index buffer: 6 indices per quad (2 triangles)
-            // Use Uint32Array since we may exceed 65535 vertices (segmentsPerRow * 4 could be > 65535)
-            const indices = segmentsPerRow * verticesPerSegment > 65535
-                ? new Uint32Array(segmentsPerRow * 6)
-                : new Uint16Array(segmentsPerRow * 6);
-
-            for (let i = 0; i < segmentsPerRow; i++) {
-                const baseVertex = i * 4;
-                const baseIndex = i * 6;
-                indices[baseIndex + 0] = baseVertex + 0;
-                indices[baseIndex + 1] = baseVertex + 1;
-                indices[baseIndex + 2] = baseVertex + 2;
-                indices[baseIndex + 3] = baseVertex + 0;
-                indices[baseIndex + 4] = baseVertex + 2;
-                indices[baseIndex + 5] = baseVertex + 3;
-            }
-
-            const geometry = new THREE.BufferGeometry();
-            geometry.setIndex(new THREE.BufferAttribute(indices, 1));
-
-            const positionAttribute = new THREE.BufferAttribute(positions, 3);
-            positionAttribute.setUsage(THREE.DynamicDrawUsage);
-            geometry.setAttribute('position', positionAttribute);
-
-            const colorAttribute = new THREE.BufferAttribute(colors, 3);
-            colorAttribute.setUsage(THREE.DynamicDrawUsage);
-            geometry.setAttribute('instanceColor', colorAttribute);
-
-            const uvAttribute = new THREE.BufferAttribute(uvs, 2);
-            uvAttribute.setUsage(THREE.DynamicDrawUsage);
-            geometry.setAttribute('uv', uvAttribute);
-
-            const brightnessAttribute = new THREE.BufferAttribute(brightness, 1);
-            brightnessAttribute.setUsage(THREE.DynamicDrawUsage);
-            geometry.setAttribute('vertexBrightness', brightnessAttribute);
-
-            // Static attributes for electrode identification (don't need dynamic usage)
-            geometry.setAttribute('electrodeIndex', new THREE.BufferAttribute(electrodeIdx, 1));
-            geometry.setAttribute('electrodeU', new THREE.BufferAttribute(electrodeU, 1));
-
-            // Dynamic attribute for per-electrode opacity (can be updated for focus dimming)
-            const channelOpacityAttribute = new THREE.BufferAttribute(channelOpacityAttr, 1);
-            channelOpacityAttribute.setUsage(THREE.DynamicDrawUsage);
-            geometry.setAttribute('channelOpacity', channelOpacityAttribute);
-
-            // Clone the shared material for this specific row/plane mesh
-            // Each mesh needs its own material instance for independent uniform updates
-            const material = sharedWaveformMaterials[planeIndex].clone();
-
-            // Initialize spike data array for this material's uniforms
-            material.uniforms.spikeData = {
-                value: new Array(maxFlashingSpikes).fill(null).map(() => new THREE.Vector4(0, 0, 0, -1))
-            };
-            material.uniforms.activeSpikeCount = { value: 0 };
-
-            const mesh = new THREE.Mesh(geometry, material);
-            mesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 500);
-            mesh.frustumCulled = true;
-            mesh.renderOrder = planeBaseOrder;
-
-            const waveformContainer = new THREE.Object3D();
-            waveformContainer.position.set(0, 0, rowBaseZ);
-            waveformContainer.add(mesh);
-            scene.add(waveformContainer);
-
-            rowWaveformPlanes[planeIndex] = {
-                container: waveformContainer,
-                geometry,
-                mesh,
-                material,  // Store reference to the cloned material
-                spikes: [],  // Track spikes for this row/plane
-            };
-        }
-
-        rowMarkers[rowIndex] = rowMarkerPlanes;
-        rowWaveforms[rowIndex] = rowWaveformPlanes;
+    for (const type of ['spike', 'stim']) {
+        const buffer = packedMarkerBuffers[type];
+        const mesh = packedMarkerMeshes[type];
+        buffer.attribute.array.fill(0, 0, 4);
+        buffer.attribute.needsUpdate = true;
+        buffer.geometry.instanceCount = 1;
+        mesh.visible = true;
     }
+
+    renderer.render(scene, camera);
+
+    for (const type of ['spike', 'stim']) {
+        const buffer = packedMarkerBuffers[type];
+        const mesh = packedMarkerMeshes[type];
+        buffer.attribute.array.fill(0, 0, 4);
+        buffer.geometry.instanceCount = 0;
+        mesh.visible = false;
+    }
+    renderer.resetState();
+}
+
+function createMea() {
+    initialisePackedTextureState();
+    resetPlaneHistorySlotMapping();
+
+    // Shared base: one indexed min/max quad per horizontal history sample. The
+    // base X coordinate is normalized within an electrode; Y and final world
+    // position are generated from history texels by the vertex shader.
+    const waveformPositions = new Float32Array(textureWidth * 4 * 3);
+    const waveformSamples = new Float32Array(textureWidth * 4);
+    const waveformIndices = new Uint16Array(textureWidth * 6);
+    for (let sample = 0; sample < textureWidth; sample++) {
+        const vertex = sample * 4;
+        const position = vertex * 3;
+        const xMin = sample / textureWidth;
+        const xMax = (sample + 1) / textureWidth;
+        waveformPositions.set([
+            xMin, 0, 0,
+            xMax, 0, 0,
+            xMax, 1, 0,
+            xMin, 1, 0,
+        ], position);
+        waveformSamples.fill(sample, vertex, vertex + 4);
+
+        const index = sample * 6;
+        waveformIndices.set([
+            vertex + 0, vertex + 1, vertex + 2,
+            vertex + 0, vertex + 2, vertex + 3,
+        ], index);
+    }
+
+    const waveformGeometry = new THREE.InstancedBufferGeometry();
+    waveformGeometry.setIndex(new THREE.BufferAttribute(waveformIndices, 1));
+    waveformGeometry.setAttribute(
+        'position',
+        new THREE.BufferAttribute(waveformPositions, 3)
+    );
+    waveformGeometry.setAttribute(
+        'sampleIndex',
+        new THREE.BufferAttribute(waveformSamples, 1)
+    );
+
+    // Static source instances cover each channel and logical plane.
+    // instanceChannel stores [physical channel, texture row, grid row, grid col].
+    // The mutable GPU attributes start as a copy and are compacted by culling.
+    const waveformInstanceCount = renderChannelCount * measurementPlanes;
+    const sourceInstanceChannels = new Float32Array(waveformInstanceCount * 4);
+    const sourceInstancePlanes = new Float32Array(waveformInstanceCount);
+    let instanceIndex = 0;
+    for (let row = 0; row < gridSize; row++) {
+        for (let plane = 0; plane < measurementPlanes; plane++) {
+            for (let col = 0; col < gridSize; col++) {
+                const channel = rowColChannelLayout[row][col];
+                sourceInstanceChannels.set([
+                    channel,
+                    channelTextureRows[channel],
+                    row,
+                    col,
+                ], instanceIndex * 4);
+                sourceInstancePlanes[instanceIndex] = plane;
+                instanceIndex++;
+            }
+        }
+    }
+    const waveformChannelAttribute = new THREE.InstancedBufferAttribute(
+        sourceInstanceChannels.slice(),
+        4
+    );
+    const waveformPlaneAttribute = new THREE.InstancedBufferAttribute(
+        sourceInstancePlanes.slice(),
+        1
+    );
+    waveformChannelAttribute.setUsage(THREE.DynamicDrawUsage);
+    waveformPlaneAttribute.setUsage(THREE.DynamicDrawUsage);
+    waveformGeometry.setAttribute(
+        'instanceChannel',
+        waveformChannelAttribute
+    );
+    waveformGeometry.setAttribute(
+        'instancePlane',
+        waveformPlaneAttribute
+    );
+    waveformGeometry.instanceCount = waveformInstanceCount;
+    waveformGeometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 500);
+    packedWaveformInstances = {
+        geometry: waveformGeometry,
+        sourceChannels: sourceInstanceChannels, // Immutable complete ordering.
+        sourcePlanes: sourceInstancePlanes,
+        channelAttribute: waveformChannelAttribute, // GPU-visible prefix.
+        planeAttribute: waveformPlaneAttribute,
+        count: waveformInstanceCount,               // Total possible instances.
+        visibleCount: waveformInstanceCount,        // Current instanceCount.
+    };
+
+    packedWaveformMaterial = new THREE.RawShaderMaterial({
+        glslVersion: THREE.GLSL3,
+        vertexShader: packedWaveformVertexShader,
+        fragmentShader: packedWaveformFragmentShader,
+        uniforms: {
+            historyTexture: { value: packedHistoryState.textures[0] },
+            eventTexture: { value: packedEventState.textures[0] },
+            historySlotsPerRow: { value: packedHistoryState.slotsPerRow },
+            planeHistorySlots: { value: planeHistorySlots },
+            planePositions: { value: planePositions },
+            planeOpacities: { value: waveformPlaneOpacities },
+            planeDepths: { value: waveformPlaneDepths },
+            channelBrightness: { value: channelBrightness },
+            channelFocus: { value: channelFocus },
+            waveformColour: {
+                value: new THREE.Vector3(
+                    noSpikeColourObject.b,
+                    noSpikeColourObject.g,
+                    noSpikeColourObject.r
+                )
+            },
+            waveformAngle: { value: 0 },
+            time: { value: 0 },
+        },
+        transparent: true,
+        blending: THREE.NormalBlending,
+        depthWrite: false,
+        side: THREE.FrontSide,
+    });
+    packedWaveformMesh = new THREE.Mesh(waveformGeometry, packedWaveformMaterial);
+    // The shader positions instances outside the base geometry bounds. Manual
+    // conservative instance compaction above replaces mesh-level culling.
+    packedWaveformMesh.frustumCulled = false;
+    packedWaveformMesh.renderOrder = 0;
+    scene.add(packedWaveformMesh);
+
+    // Markers retain canonical CPU event lists, while the GPU-facing attributes
+    // contain visible events only. eventData is [sample, row, column, physical
+    // slot]. The vertex shader resolves the slot back to its current logical
+    // plane and builds its world position without per-instance matrices.
+    const markerCapacity = renderChannelCount * measurementPlanes * textureWidth;
+    const markerBaseGeometry = new THREE.PlaneGeometry(6, 6);
+    for (const [type, atlasColumn] of [['spike', 0], ['stim', 1]]) {
+        const geometry = new THREE.InstancedBufferGeometry();
+        geometry.copy(markerBaseGeometry);
+        const markerData = new Float32Array(markerCapacity * 4);
+        const eventAttribute = new THREE.InstancedBufferAttribute(
+            new Float32Array(markerCapacity * 4),
+            4
+        );
+        eventAttribute.setUsage(THREE.DynamicDrawUsage);
+        geometry.setAttribute('eventData', eventAttribute);
+        geometry.instanceCount = 0;
+        geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 500);
+
+        const material = new THREE.RawShaderMaterial({
+            glslVersion: THREE.GLSL3,
+            vertexShader: packedMarkerVertexShader,
+            fragmentShader: packedMarkerFragmentShader,
+            uniforms: {
+                markerAtlas: { value: markerAtlasTexture },
+                historySlotPlanes: { value: historySlotPlanes },
+                planePositions: { value: planePositions },
+                markerOpacities: { value: markerPlaneOpacities },
+                waveformAngle: { value: 0 },
+                markerAtlasColumn: { value: atlasColumn },
+            },
+            transparent: true,
+            depthWrite: false,
+            side: THREE.FrontSide,
+            blending: THREE.CustomBlending,
+            blendSrc: THREE.SrcAlphaFactor,
+            blendDst: THREE.OneMinusSrcAlphaFactor,
+            blendSrcAlpha: THREE.OneFactor,
+            blendDstAlpha: THREE.OneFactor,
+        });
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.frustumCulled = false;
+        mesh.renderOrder = atlasColumn + 1;
+        mesh.visible = false;
+        scene.add(mesh);
+
+        packedMarkerMaterials.push(material);
+        packedMarkerMeshes[type] = mesh;
+        packedMarkerBuffers[type] = {
+            geometry,
+            attribute: eventAttribute, // GPU-visible compacted prefix.
+            data: markerData,          // Canonical events, including off-screen.
+            capacity: markerCapacity,
+            count: 0,                  // Canonical event count.
+            visibleCount: 0,           // Current geometry.instanceCount.
+        };
+    }
+    markerBaseGeometry.dispose();
 
     // Create electrode grid for raycasting/interaction (simplified - no waveform geometry)
     for (let colIndex = 0; colIndex < gridSize; colIndex++) {
@@ -2405,13 +3370,18 @@ function createMea() {
     }
 
     resetMeaPlanePositions();
+    prewarmPackedRenderer();
 
     renderer.domElement.style.filter = windowStyle.getPropertyValue('--canvas-3d-filter');
+    renderer.domElement.style.touchAction = 'none';
 
     renderer.domElement.addEventListener('click', onRendererMouseClick, false);
     renderer.domElement.addEventListener('contextmenu', onRendererRightClick, false);
     renderer.domElement.addEventListener('mousemove', onRendererMouseOver, false);
     renderer.domElement.addEventListener('mouseout', onRendererMouseOut, false);
+    renderer.domElement.addEventListener('touchstart', onTouchStart, { passive: false });
+    renderer.domElement.addEventListener('touchmove', onTouchMove, { passive: false });
+    renderer.domElement.addEventListener('touchend', onTouchEnd, { passive: false });
 }
 
 function render(timestamp) {
@@ -2468,7 +3438,7 @@ function render(timestamp) {
     const depthPerMs = electrodeDepth / (textureWidth * measurementPlanes * analysisMsPerResult)
     let planesCompleted = 0
 
-    // Check for resuming before the pause check to ensure material cache is restored
+    // Reset packed history before the pause check when playback resumes.
     if (window.resuming === true) {
         window.resuming = false;
         clearGeometries();
@@ -2525,8 +3495,13 @@ function render(timestamp) {
         }
     }
 
-    const analysisToRender = getAnalysisToRender(maxAnalysisToRender);
-    const analysisMissing  = maxAnalysisToRender - analysisToRender.length;
+    // The analysis module owns and reuses this channel-major Uint16Array. Read
+    // it synchronously: retaining it beyond this frame would observe later data.
+    const analysisToRender = getPackedAnalysisToRender(maxAnalysisToRender);
+    const analysisCount    = analysisToRender.count;
+    const analysisStride   = analysisToRender.stride;
+    const analysisData     = analysisToRender.data;
+    const analysisMissing  = maxAnalysisToRender - analysisCount;
 
     if (DEBUG_MODE)
     {
@@ -2538,16 +3513,23 @@ function render(timestamp) {
     }
 
     if (window.paused === true) {
+        updatePackedInstanceVisibility(
+            packedWaveformMaterial.uniforms.waveformAngle.value
+        );
+        flushPackedMarkerBuffers();
         bloomRenderer.render();
         return;
     }
 
-    const operations = [];
-    let amountToDraw = analysisToRender.length + analysisMissing;
+    let operationCount = 0;
+    let amountToDraw = analysisCount + analysisMissing;
 
     while (amountToDraw > 0 && drawPlane < measurementPlanes) {
         const thisDrawAmount = Math.min(amountToDraw, textureWidth - drawPos);
-        operations.push({ drawPlane, drawPos, thisDrawAmount });
+        drawOperationPlanes[operationCount] = drawPlane;
+        drawOperationPositions[operationCount] = drawPos;
+        drawOperationAmounts[operationCount] = thisDrawAmount;
+        operationCount++;
         amountToDraw -= thisDrawAmount;
         drawPos += thisDrawAmount;
 
@@ -2565,321 +3547,61 @@ function render(timestamp) {
     // _cameraFloorVector is already set to (0, 0, 1) at initialization
     const angleInRadians = _cameraVector.angleTo(_cameraFloorVector);
 
-    // Reset row-level marker and waveform plane data for planes that completed
-    for (let rowIndex = 0; rowIndex < gridSize; rowIndex++) {
-        for (let i = 0; i < planesCompleted; i++) {
-            // Cycle the row marker plane data (shift and push)
-            const markerPlane = rowMarkers[rowIndex].shift();
-            markerPlane.instancedMeshes.spike.count = 0;
-            markerPlane.instancedMeshes.stim.count = 0;
-            rowMarkers[rowIndex].push(markerPlane);
+    recyclePackedPlaneSlots(planesCompleted);
+    writePackedAnalysis(
+        operationCount,
+        analysisCount,
+        analysisStride,
+        analysisData,
+        elapsedTime
+    );
 
-            // Cycle the row waveform plane data (shift and push)
-            const waveformPlane = rowWaveforms[rowIndex].shift();
-            // Clear the geometry positions
-            const positions = waveformPlane.geometry.attributes.position.array;
-            positions.fill(0);
-            waveformPlane.geometry.attributes.position.needsUpdate = true;
-            // Reset brightness
-            const brightness = waveformPlane.geometry.attributes.vertexBrightness.array;
-            brightness.fill(1.0);
-            waveformPlane.geometry.attributes.vertexBrightness.needsUpdate = true;
-            // Clear spike flash data
-            waveformPlane.spikes = [];
-            rowWaveforms[rowIndex].push(waveformPlane);
-        }
-    }
-
-    // Process analysis data into row-level waveform geometries
-    let analysisIndex = 0;
-
-    for (const { drawPlane: currentDrawPlane, drawPos: currentDrawPos, thisDrawAmount } of operations) {
-        // For each draw position in this operation
-        for (let drawOffset = 0; drawOffset < thisDrawAmount; drawOffset++) {
-            const drawX = currentDrawPos + drawOffset;
-            const analysis = analysisToRender[analysisIndex++];
-
-            if (!analysis) continue;
-
-            // Process each row and column for this time point
-            for (let rowIndex = 0; rowIndex < gridSize; rowIndex++) {
-                const rowWaveformPlane = rowWaveforms[rowIndex][currentDrawPlane];
-                const rowMarkerPlane = rowMarkers[rowIndex][currentDrawPlane];
-
-                const positions  = rowWaveformPlane.geometry.attributes.position.array;
-                const colors     = rowWaveformPlane.geometry.attributes.instanceColor.array;
-                const uvs        = rowWaveformPlane.geometry.attributes.uv.array;
-                const brightness = rowWaveformPlane.geometry.attributes.vertexBrightness.array;
-
-                const spikeMesh = rowMarkerPlane.instancedMeshes.spike;
-                const stimMesh  = rowMarkerPlane.instancedMeshes.stim;
-
-                for (let colIndex = 0; colIndex < gridSize; colIndex++) {
-                    const channel = rowColChannelLayout[rowIndex][colIndex];
-
-                    // Skip disconnected corner electrodes (channels 0, 7, 56, 63)
-                    if (disconnectedChannels.has(channel)) continue;
-
-                    const electrodeXPos = left + (colIndex * (electrodeWidth + gapSizeX)) + (halfElectrodeWidth);
-
-                    const entry = analysis[channel];
-
-                    // Calculate x position for this data point (world coordinates)
-                    const xPos = electrodeXPos + (drawX / textureWidth) * electrodeWidth - halfElectrodeWidth;
-                    const xPosNext = electrodeXPos + ((drawX + 1) / textureWidth) * electrodeWidth - halfElectrodeWidth;
-
-                    // Check for spikes/stims and queue marker data
-                    if (entry.hasSpike || entry.hasStim) {
-                        const mesh = entry.hasStim ? stimMesh : spikeMesh;
-
-                        dummy.position.set(
-                            xPos + (0.5 / textureWidth * electrodeWidth),
-                            3.0,
-                            0
-                        );
-                        dummy.updateMatrix();
-                        mesh.setMatrixAt(mesh.count, dummy.matrix);
-                        mesh.count++;
-
-                        if (entry.hasSpike) {
-                            channelBrightness[channel] = flashBrightness;
-
-                            // Record spike for localized flash effect
-                            // spikeData: x = U position within electrode, y = unused, z = time, w = electrode index
-                            const spikeU = (drawX + 0.5) / textureWidth;
-
-                            // Add spike to this row/plane's spike list (FIFO)
-                            if (rowWaveformPlane.spikes.length >= maxFlashingSpikes) {
-                                rowWaveformPlane.spikes.shift();
-                            }
-                            rowWaveformPlane.spikes.push({
-                                u: spikeU,
-                                time: elapsedTime,
-                                electrodeIdx: colIndex
-                            });
-                        }
-                    }
-
-                    // Scale to measurement height
-                    const yMin = (entry.min * measurementHeight) - (measurementHeight / 2);
-                    let yMax = (entry.max * measurementHeight) - (measurementHeight / 2);
-
-                    const minHeight = 0.5;
-                    if (Math.abs(yMax - yMin) < minHeight && yMax !== yMin) {
-                        const mid = (yMin + yMax) / 4;
-                        yMax = mid + minHeight / 4;
-                    }
-
-                    const color = noSpikeColourObject;
-
-                    // Calculate buffer indices for merged row geometry
-                    const electrodeSegmentOffset = colIndex * textureWidth;
-                    const segmentIndex = electrodeSegmentOffset + drawX;
-                    const baseIdx = segmentIndex * 12; // 4 vertices * 3 components
-
-                    // Vertex positions (world coordinates)
-                    positions[baseIdx + 0] = xPos;      positions[baseIdx + 1] = yMin; positions[baseIdx + 2] = 0;
-                    positions[baseIdx + 3] = xPosNext;  positions[baseIdx + 4] = yMin; positions[baseIdx + 5] = 0;
-                    positions[baseIdx + 6] = xPosNext;  positions[baseIdx + 7] = yMax; positions[baseIdx + 8] = 0;
-                    positions[baseIdx + 9] = xPos;      positions[baseIdx + 10] = yMax; positions[baseIdx + 11] = 0;
-
-                    // Colors
-                    for (let v = 0; v < 4; v++) {
-                        const colorIdx = baseIdx + v * 3;
-                        colors[colorIdx + 0] = color.b;
-                        colors[colorIdx + 1] = color.g;
-                        colors[colorIdx + 2] = color.r;
-                    }
-
-                    // UVs
-                    const uvIdx = segmentIndex * 8;
-                    const uMin = drawX / textureWidth;
-                    const uMax = (drawX + 1) / textureWidth;
-                    uvs[uvIdx + 0] = uMin; uvs[uvIdx + 1] = entry.min;
-                    uvs[uvIdx + 2] = uMax; uvs[uvIdx + 3] = entry.min;
-                    uvs[uvIdx + 4] = uMax; uvs[uvIdx + 5] = entry.max;
-                    uvs[uvIdx + 6] = uMin; uvs[uvIdx + 7] = entry.max;
-
-                    // Per-vertex brightness
-                    const brightnessIdx = segmentIndex * 4;
-                    const channelBright = channelBrightness[channel];
-                    brightness[brightnessIdx + 0] = channelBright;
-                    brightness[brightnessIdx + 1] = channelBright;
-                    brightness[brightnessIdx + 2] = channelBright;
-                    brightness[brightnessIdx + 3] = channelBright;
-                }
-
-                // Mark attributes as needing update (once per row per operation batch)
-                rowWaveformPlane.geometry.attributes.position.needsUpdate = true;
-                rowWaveformPlane.geometry.attributes.instanceColor.needsUpdate = true;
-                rowWaveformPlane.geometry.attributes.uv.needsUpdate = true;
-                rowWaveformPlane.geometry.attributes.vertexBrightness.needsUpdate = true;
+    // Brightness now lives in one 64-float uniform array, so every visible
+    // sample reacts without touching hundreds of thousands of vertices.
+    if (analysisCount > 0) {
+        const brightnessDecay = Math.pow(flashDecayRate, analysisCount);
+        for (const channel of renderChannels) {
+            if (channelBrightness[channel] > 1.0) {
+                channelBrightness[channel] *= brightnessDecay;
+                if (channelBrightness[channel] < 1.0)
+                    channelBrightness[channel] = 1.0;
             }
         }
     }
 
-    // Decay brightness for all channels and track which need vertex updates
-    const channelsNeedingBrightnessUpdate = [];
-    for (let channel = 0; channel < 64; channel++) {
-        if (channelBrightness[channel] > 1.0) {
-            channelsNeedingBrightnessUpdate.push(channel);
-            for (let i = 0; i < analysisToRender.length; i++) {
-                channelBrightness[channel] *= flashDecayRate;
-            }
-            if (channelBrightness[channel] < 1.0) {
-                channelBrightness[channel] = 1.0;
-            }
-        }
+    const markerFadeOutPeriod = 2 * (electrodeDepth / measurementPlanes);
+    const markerFadeOutEnd    = 1 * (electrodeDepth / measurementPlanes);
+    const waveformFadeOutPeriod = 2 * (electrodeDepth / measurementPlanes);
+    for (let planeIndex = 0; planeIndex < measurementPlanes; planeIndex++) {
+        const planePosition = planePositions[planeIndex];
+        markerPlaneOpacities[planeIndex] = Math.max(
+            0,
+            planePosition > 0 - halfElectrodeDepth + markerFadeOutPeriod
+                ? 1.0
+                : (planePosition + halfElectrodeDepth - markerFadeOutEnd) /
+                    (markerFadeOutPeriod - markerFadeOutEnd)
+        );
+        waveformPlaneOpacities[planeIndex] = Math.max(
+            0,
+            planePosition > 0 - halfElectrodeDepth + waveformFadeOutPeriod
+                ? 1.0
+                : (planePosition + halfElectrodeDepth) / waveformFadeOutPeriod
+        );
+        waveformPlaneDepths[planeIndex] = Math.max(
+            0,
+            Math.min(1, (planePosition + halfElectrodeDepth) / electrodeDepth)
+        );
     }
 
-    // Update brightness attribute for ALL vertices of electrodes with active flashing
-    // This ensures existing waveform data also flashes, not just newly drawn data
-    for (let rowIndex = 0; rowIndex < gridSize; rowIndex++) {
-        for (let colIndex = 0; colIndex < gridSize; colIndex++) {
-            const channel = rowColChannelLayout[rowIndex][colIndex];
-
-            // Skip disconnected corner electrodes (channels 0, 7, 56, 63)
-            if (disconnectedChannels.has(channel)) continue;
-
-            // Only update if this channel needs a brightness update
-            if (!channelsNeedingBrightnessUpdate.includes(channel)) continue;
-
-            const channelBright = channelBrightness[channel];
-            const electrodeSegmentOffset = colIndex * textureWidth;
-
-            // Update brightness for this electrode across ALL planes in this row
-            for (let planeIndex = 0; planeIndex < measurementPlanes; planeIndex++) {
-                const waveformPlane = rowWaveforms[rowIndex][planeIndex];
-                const brightness = waveformPlane.geometry.attributes.vertexBrightness.array;
-
-                // Update all segments for this electrode
-                for (let seg = 0; seg < textureWidth; seg++) {
-                    const segmentIndex = electrodeSegmentOffset + seg;
-                    const brightnessIdx = segmentIndex * 4;
-                    brightness[brightnessIdx + 0] = channelBright;
-                    brightness[brightnessIdx + 1] = channelBright;
-                    brightness[brightnessIdx + 2] = channelBright;
-                    brightness[brightnessIdx + 3] = channelBright;
-                }
-
-                waveformPlane.geometry.attributes.vertexBrightness.needsUpdate = true;
-            }
-        }
-    }
-
-    // Update row-level waveform and marker containers
-    for (let rowIndex = 0; rowIndex < gridSize; rowIndex++) {
-        const rowBaseZ = back + (rowIndex * (electrodeDepth + gapSizeZ)) + (halfElectrodeDepth);
-
-        for (let planeIndex = 0; planeIndex < measurementPlanes; planeIndex++) {
-            // Update waveform container position and rotation
-            const waveformPlane = rowWaveforms[rowIndex][planeIndex];
-            waveformPlane.container.position.z = rowBaseZ + planePositions[planeIndex];
-            waveformPlane.container.rotation.x = -angleInRadians;
-
-            const planeBaseOrder = planeIndex * 1000 + rowIndex * 100000;
-            waveformPlane.mesh.renderOrder = planeBaseOrder;
-
-            // Calculate opacity and depth factor based on this plane's actual position
-            const fadeOutPeriod = 2 * (electrodeDepth / measurementPlanes);
-            let currentOpacity;
-            if (planePositions[planeIndex] > 0 - halfElectrodeDepth + fadeOutPeriod) {
-                currentOpacity = 1.0;
-            } else {
-                currentOpacity = (planePositions[planeIndex] + halfElectrodeDepth) / fadeOutPeriod;
-            }
-
-            const depthFactor = (planePositions[planeIndex] + halfElectrodeDepth) / electrodeDepth;
-
-            // Update THIS mesh's material uniforms (cloned material, not shared)
-            waveformPlane.material.uniforms.opacity.value = Math.max(0.0, currentOpacity);
-            waveformPlane.material.uniforms.depthFactor.value = Math.max(0.0, Math.min(1.0, depthFactor));
-            waveformPlane.material.uniforms.time.value = elapsedTime;
-
-            // Update spike flash uniforms - filter expired spikes and update uniform array
-            waveformPlane.spikes = waveformPlane.spikes.filter(spike => (elapsedTime - spike.time) < 2.0);
-
-            const spikeDataArray = waveformPlane.material.uniforms.spikeData.value;
-            const activeCount = Math.min(waveformPlane.spikes.length, maxFlashingSpikes);
-
-            for (let i = 0; i < maxFlashingSpikes; i++) {
-                if (i < activeCount) {
-                    const spike = waveformPlane.spikes[i];
-                    spikeDataArray[i].set(spike.u, 0, spike.time, spike.electrodeIdx);
-                } else {
-                    spikeDataArray[i].set(0, 0, 0, -1);  // Invalid electrode index
-                }
-            }
-            waveformPlane.material.uniforms.activeSpikeCount.value = activeCount;
-
-            // Update marker container
-            const markerPlane = rowMarkers[rowIndex][planeIndex];
-            const spikeMesh = markerPlane.instancedMeshes.spike;
-            const stimMesh = markerPlane.instancedMeshes.stim;
-
-            markerPlane.container.position.z = rowBaseZ + planePositions[planeIndex];
-            markerPlane.container.rotation.x = -angleInRadians;
-
-            const spikeOrder = planeBaseOrder + 100;
-            const stimOrder = planeBaseOrder + 200;
-
-            spikeMesh.renderOrder = spikeOrder;
-            stimMesh.renderOrder = stimOrder;
-
-            // Flag matrices for update and set visibility
-            if (spikeMesh.count > 0) {
-                spikeMesh.visible = true;
-                spikeMesh.instanceMatrix.needsUpdate = true;
-            } else {
-                spikeMesh.visible = false;
-            }
-
-            if (stimMesh.count > 0) {
-                stimMesh.visible = true;
-                stimMesh.instanceMatrix.needsUpdate = true;
-            } else {
-                stimMesh.visible = false;
-            }
-        }
-    }
+    preparePackedSceneForRender(angleInRadians, elapsedTime);
 
     if (DEBUG_MODE) {
         addEndTime = performance.now();
-
-        // Count total markers on screen (from row-level meshes)
-        let totalMarkers = 0;
-        for (let rowIndex = 0; rowIndex < gridSize; rowIndex++) {
-            for (let planeIndex = 0; planeIndex < measurementPlanes; planeIndex++) {
-                const rowPlane = rowMarkers[rowIndex][planeIndex];
-                totalMarkers += rowPlane.instancedMeshes.spike.count;
-                totalMarkers += rowPlane.instancedMeshes.stim.count;
-            }
-        }
+        const totalMarkers = packedMarkerBuffers.spike.visibleCount +
+            packedMarkerBuffers.stim.visibleCount;
         markerCountHistory.push(totalMarkers);
         if (markerCountHistory.length > maxHistoryLength) {
             markerCountHistory.shift();
-        }
-    }
-
-    // Update marker opacity directly on each row plane
-    const markerFadeOutPeriod = 2 * (electrodeDepth / measurementPlanes);
-    const markerFadeOutEnd    = 1 * (electrodeDepth / measurementPlanes);
-
-    for (let rowIndex = 0; rowIndex < gridSize; rowIndex++) {
-        for (let planeIndex = 0; planeIndex < measurementPlanes; planeIndex++) {
-            const rowPlane = rowMarkers[rowIndex][planeIndex];
-            const planePosition = planePositions[planeIndex];
-
-            const currentMarkerOpacity = Math.max(0, planePosition > 0 - halfElectrodeDepth + markerFadeOutPeriod ? 1.0 :
-                (planePosition + halfElectrodeDepth - markerFadeOutEnd) / (markerFadeOutPeriod - markerFadeOutEnd));
-
-            const targetOpacity = currentMarkerOpacity;
-
-            // Update the materials attached to this row plane's instanced meshes
-            if (Math.abs(rowPlane.instancedMeshes.stim.material.opacity - targetOpacity) > 0.01) {
-                rowPlane.instancedMeshes.stim.material.opacity = targetOpacity;
-                rowPlane.instancedMeshes.spike.material.opacity = targetOpacity;
-            }
         }
     }
 
@@ -2917,12 +3639,10 @@ function render(timestamp) {
     }
 
     bloomRenderer.render();
+    finishPackedTextureFrame();
 
-    // Update adaptive quality based on frame time
-    if (lastTimestamp !== undefined) {
-        const frameTimeMs = timestamp - lastTimestamp;
-        updateAdaptiveQuality(frameTimeMs);
-    }
+    // lastTimestamp was advanced above, so reuse the captured frame delta.
+    updateAdaptiveQuality(relativeTimestamp);
 }
 
 function doRendererLayout() {
@@ -2936,8 +3656,13 @@ function doRendererLayout() {
 
     devicePixelRatio = window.devicePixelRatio || 1;
 
-    let width = Math.floor(document.body.clientWidth);
-    let height = Math.floor(document.body.clientHeight);
+    let width  = Math.floor(rendererElement.clientWidth || document.body.clientWidth);
+    let height = Math.floor(Math.max(
+        window.innerHeight || 0,
+        rendererElement.clientHeight || 0,
+        document.documentElement.clientHeight || 0,
+        document.body.clientHeight || 0
+    ));
 
     renderer.setPixelRatio(devicePixelRatio);
     renderer.setSize(width, height);
@@ -2976,7 +3701,11 @@ function createRenderer() {
     }
 
     const width  = visualiserContainer?.clientWidth || 1;
-    const height = visualiserContainer?.clientHeight || 1;
+    const height = Math.max(
+        window.innerHeight || 0,
+        visualiserContainer?.clientHeight || 0,
+        document.documentElement.clientHeight || 0
+    ) || 1;
 
     let renderer;
     try {
@@ -3151,7 +3880,7 @@ function createBloomRenderer(renderer, scene, camera, width, height) {
     debugCanvas.style.top           = '0';
     debugCanvas.style.left          = '0';
     debugCanvas.style.pointerEvents = 'none';
-    debugCanvas.style.zIndex        = '1000';
+    debugCanvas.style.zIndex        = '10000';
 
     debugCanvas.width        = width * pixelRatio;
     debugCanvas.height       = height * pixelRatio;
@@ -3159,9 +3888,13 @@ function createBloomRenderer(renderer, scene, camera, width, height) {
     debugCanvas.style.height = `${height}px`;
     const debugCtx = debugCanvas.getContext('2d');
 
-    // Append debug canvas after the WebGL canvas (only in debug mode)
+    // Keep body-level stacking, but match the 3D renderer's initial visibility.
     if (DEBUG_MODE) {
-        rendererElement.appendChild(debugCanvas);
+        debugCanvas.style.display =
+            rendererElement.style.display === 'none' || rendererElement.hidden
+                ? 'none'
+                : 'block';
+        document.body.appendChild(debugCanvas);
     }
 
     const targetType = THREE.UnsignedByteType;
@@ -3345,210 +4078,108 @@ function createBloomRenderer(renderer, scene, camera, width, height) {
     tiltShiftSceneV.add(tiltShiftQuadV);
 
     const orthoCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    let totalDrawCalls = 0;
+    let totalTriangles = 0;
+
+    function renderPass(target, clearColor, clearAlpha, passScene, passCamera) {
+        renderer.setRenderTarget(target);
+        renderer.setClearColor(clearColor, clearAlpha);
+        renderer.clear();
+        renderer.render(passScene, passCamera);
+
+        if (DEBUG_MODE) {
+            totalDrawCalls += renderer.info.render.calls;
+            totalTriangles += renderer.info.render.triangles;
+        }
+    }
 
     return {
         render: function() {
             // Store original clear color and alpha
             const originalClearColor = renderer.getClearColor(new THREE.Color());
             const originalClearAlpha = renderer.getClearAlpha();
-
             const pipelineStart = DEBUG_MODE ? performance.now() : 0;
-            let t0, t1, t2, t3, t4, t5, t6, t7, t8;
-            let totalDrawCalls = 0;
-            let totalTriangles = 0;
 
-            if (DEBUG_MODE) {
-                t0 = performance.now();
-                renderer.info.reset();
+            // Post-processing pass table, excluding the scene render:
+            //
+            //   bloom  tilt   passes
+            //   off    off    1 pass-through resolve
+            //   on     off    bright, blur H, blur V, composite
+            //   off    on     tilt H, tilt V
+            //   on     on     bright, blur H, blur V, composite, tilt H, tilt V
+            //
+            // Strength checks matter because camera zoom can reduce an enabled
+            // effect to zero. In that case its passes must also be skipped.
+            const bloomActive = currentQualitySettings.bloomEnabled &&
+                compositeMaterial.uniforms.bloomStrength.value > 0;
+            const tiltShiftActive = currentQualitySettings.tiltShiftEnabled &&
+                tiltShiftMaterialH.uniforms.blurStrength.value > 0;
+
+            totalDrawCalls = 0;
+            totalTriangles = 0;
+
+            // Always retain the MSAA render target. It is also the source for
+            // post-processing and the final pass-through path.
+            renderPass(renderTarget, 0x000000, 0, scene, camera);
+
+            if (bloomActive) {
+                brightPassMaterial.uniforms.tDiffuse.value = renderTarget.texture;
+                renderPass(brightTarget, 0x000000, 0, brightPassScene, orthoCamera);
+
+                blurPassMaterial1.uniforms.tDiffuse.value = brightTarget.texture;
+                renderPass(blurTarget1, 0x000000, 0, blurPassScene1, orthoCamera);
+
+                blurPassMaterial2.uniforms.tDiffuse.value = blurTarget1.texture;
+                renderPass(blurTarget2, 0x000000, 0, blurPassScene2, orthoCamera);
+
+                compositeMaterial.uniforms.tDiffuse.value = renderTarget.texture;
+                compositeMaterial.uniforms.tBloom.value = blurTarget2.texture;
+                renderPass(
+                    tiltShiftActive ? tiltShiftTarget : null,
+                    tiltShiftActive ? 0x000000 : originalClearColor,
+                    tiltShiftActive ? 0 : originalClearAlpha,
+                    compositeScene,
+                    orthoCamera
+                );
             }
 
-            // 1. Render scene to render target
-            renderer.setRenderTarget(renderTarget);
-            renderer.setClearColor(0x000000, 0);
-            renderer.clear();
-            renderer.render(scene, camera);
+            if (tiltShiftActive) {
+                tiltShiftMaterialH.uniforms.tDiffuse.value = bloomActive
+                    ? tiltShiftTarget.texture
+                    : renderTarget.texture;
+                renderPass(tiltShiftTemp, 0x000000, 0, tiltShiftSceneH, orthoCamera);
 
-            if (DEBUG_MODE) {
-                t1 = performance.now();
-                totalDrawCalls += renderer.info.render.calls;
-                totalTriangles += renderer.info.render.triangles;
-            }
-
-            // Skip bloom passes entirely if bloom is disabled (low quality mode)
-            if (!currentQualitySettings.bloomEnabled) {
-                // Skip directly to tilt-shift or final output
-                if (DEBUG_MODE) {
-                    t2 = t1; t3 = t1; t4 = t1; t5 = t1; // Mark bloom passes as skipped
-                }
-
-                // Apply tilt-shift if enabled, otherwise render directly to screen
-                if (currentQualitySettings.tiltShiftEnabled) {
-                    tiltShiftMaterialH.uniforms.tDiffuse.value = renderTarget.texture;
-                    renderer.setRenderTarget(tiltShiftTemp);
-                    renderer.setClearColor(0x000000, 0);
-                    renderer.clear();
-                    renderer.render(tiltShiftSceneH, orthoCamera);
-
-                    if (DEBUG_MODE) {
-                        t6 = performance.now();
-                        totalDrawCalls += renderer.info.render.calls;
-                        totalTriangles += renderer.info.render.triangles;
-                    }
-
-                    tiltShiftMaterialV.uniforms.tDiffuse.value = tiltShiftTemp.texture;
-                    renderer.setRenderTarget(null);
-                    renderer.setClearColor(originalClearColor, originalClearAlpha);
-                    renderer.clear();
-                    renderer.render(tiltShiftSceneV, orthoCamera);
-
-                    if (DEBUG_MODE) {
-                        t7 = performance.now();
-                        t8 = t7;
-                        totalDrawCalls += renderer.info.render.calls;
-                        totalTriangles += renderer.info.render.triangles;
-                    }
-                } else {
-                    // No bloom, no tilt-shift - render scene directly to screen
-                    if (DEBUG_MODE) {
-                        t6 = t5; t7 = t5;
-                    }
-
-                    // Use pass-through shader to copy render target to screen
-                    tiltShiftMaterialV.uniforms.tDiffuse.value = renderTarget.texture;
-                    tiltShiftMaterialV.uniforms.blurStrength.value = 0;
-                    renderer.setRenderTarget(null);
-                    renderer.setClearColor(originalClearColor, originalClearAlpha);
-                    renderer.clear();
-                    renderer.render(tiltShiftSceneV, orthoCamera);
-
-                    if (DEBUG_MODE) {
-                        t8 = performance.now();
-                        totalDrawCalls += renderer.info.render.calls;
-                        totalTriangles += renderer.info.render.triangles;
-                    }
-                }
-
-                // Skip to debug overlay section
-                if (DEBUG_MODE) {
-                    lastDrawCalls = totalDrawCalls;
-                    lastTriangles = totalTriangles;
-                    pipelineSceneHistory.push(t8 - t0);  // Total GPU rendering time
-                    if (pipelineSceneHistory.length > maxHistoryLength) pipelineSceneHistory.shift();
-                }
-
-                // Render debug overlay if enabled
-                if (DEBUG_MODE) {
-                    this.renderDebugOverlay();
-                }
-                return;
-            }
-
-            // 2. Extract bright areas (bloom enabled path)
-            brightPassMaterial.uniforms.tDiffuse.value = renderTarget.texture;
-            renderer.setRenderTarget(brightTarget);
-            renderer.setClearColor(0x000000, 0);
-            renderer.clear();
-            renderer.render(brightPassScene, orthoCamera);
-
-            if (DEBUG_MODE) {
-                t2 = performance.now();
-                totalDrawCalls += renderer.info.render.calls;
-                totalTriangles += renderer.info.render.triangles;
-            }
-
-            // 3. Blur horizontally
-            blurPassMaterial1.uniforms.tDiffuse.value = brightTarget.texture;
-            renderer.setRenderTarget(blurTarget1);
-            renderer.setClearColor(0x000000, 0);
-            renderer.clear();
-            renderer.render(blurPassScene1, orthoCamera);
-
-            if (DEBUG_MODE) {
-                t3 = performance.now();
-                totalDrawCalls += renderer.info.render.calls;
-                totalTriangles += renderer.info.render.triangles;
-            }
-
-            // 4. Blur vertically
-            blurPassMaterial2.uniforms.tDiffuse.value = blurTarget1.texture;
-            renderer.setRenderTarget(blurTarget2);
-            renderer.setClearColor(0x000000, 0);
-            renderer.clear();
-            renderer.render(blurPassScene2, orthoCamera);
-
-            if (DEBUG_MODE) {
-                t4 = performance.now();
-                totalDrawCalls += renderer.info.render.calls;
-                totalTriangles += renderer.info.render.triangles;
-            }
-
-            // 5. Composite original + bloom
-            compositeMaterial.uniforms.tDiffuse.value = renderTarget.texture;
-            compositeMaterial.uniforms.tBloom.value = blurTarget2.texture;
-            renderer.setRenderTarget(tiltShiftTarget);
-            renderer.setClearColor(0x000000, 0);
-            renderer.clear();
-            renderer.render(compositeScene, orthoCamera);
-
-            if (DEBUG_MODE) {
-                t5 = performance.now();
-                totalDrawCalls += renderer.info.render.calls;
-                totalTriangles += renderer.info.render.triangles;
-            }
-
-            // 6. Apply tilt-shift blur horizontally (skip if disabled in quality settings)
-            if (currentQualitySettings.tiltShiftEnabled) {
-                tiltShiftMaterialH.uniforms.tDiffuse.value = tiltShiftTarget.texture;
-                renderer.setRenderTarget(tiltShiftTemp);
-                renderer.setClearColor(0x000000, 0);
-                renderer.clear();
-                renderer.render(tiltShiftSceneH, orthoCamera);
-            }
-
-            if (DEBUG_MODE) {
-                t6 = performance.now();
-                totalDrawCalls += renderer.info.render.calls;
-                totalTriangles += renderer.info.render.triangles;
-            }
-
-            // 7. Apply tilt-shift blur vertically (or output composite directly if tilt-shift disabled)
-            if (currentQualitySettings.tiltShiftEnabled) {
                 tiltShiftMaterialV.uniforms.tDiffuse.value = tiltShiftTemp.texture;
-                renderer.setRenderTarget(null);
-                renderer.setClearColor(originalClearColor, originalClearAlpha);
-                renderer.clear();
-                renderer.render(tiltShiftSceneV, orthoCamera);
-            } else {
-                // Skip tilt-shift entirely - render composite directly to screen
-                renderer.setRenderTarget(null);
-                renderer.setClearColor(originalClearColor, originalClearAlpha);
-                renderer.clear();
-                // Use a simple pass-through for the composite result
-                tiltShiftMaterialV.uniforms.tDiffuse.value = tiltShiftTarget.texture;
-                tiltShiftMaterialV.uniforms.blurStrength.value = 0; // Disable blur in shader
-                renderer.render(tiltShiftSceneV, orthoCamera);
+                renderPass(
+                    null,
+                    originalClearColor,
+                    originalClearAlpha,
+                    tiltShiftSceneV,
+                    orthoCamera
+                );
+            } else if (!bloomActive) {
+                // Preserve the requested strength while using this shader as a
+                // one-draw pass-through for the MSAA target.
+                const tiltShiftStrength = tiltShiftMaterialV.uniforms.blurStrength.value;
+                tiltShiftMaterialV.uniforms.tDiffuse.value = renderTarget.texture;
+                tiltShiftMaterialV.uniforms.blurStrength.value = 0;
+                renderPass(
+                    null,
+                    originalClearColor,
+                    originalClearAlpha,
+                    tiltShiftSceneV,
+                    orthoCamera
+                );
+                tiltShiftMaterialV.uniforms.blurStrength.value = tiltShiftStrength;
             }
 
             if (DEBUG_MODE) {
-                t7 = performance.now();
-                totalDrawCalls += renderer.info.render.calls;
-                totalTriangles += renderer.info.render.triangles;
-            }
-
-            if (DEBUG_MODE) {
-                t8 = performance.now();
-
-                // Store accumulated render stats
                 lastDrawCalls = totalDrawCalls;
                 lastTriangles = totalTriangles;
+                pipelineSceneHistory.push(performance.now() - pipelineStart);
+                if (pipelineSceneHistory.length > maxHistoryLength)
+                    pipelineSceneHistory.shift();
 
-                // Record total GPU rendering time
-                pipelineSceneHistory.push(t8 - t0);
-                if (pipelineSceneHistory.length > maxHistoryLength) pipelineSceneHistory.shift();
-            }
-
-            // 8. Draw debug text overlay and plots if in debug mode
-            if (DEBUG_MODE) {
                 this.renderDebugOverlay();
             }
         },
@@ -3669,6 +4300,10 @@ function createBloomRenderer(renderer, scene, camera, width, height) {
             debugCanvas.height       = h * pixelRatio;
             debugCanvas.style.width  = `${w}px`;
             debugCanvas.style.height = `${h}px`;
+        },
+        setDebugVisible: function(visible) {
+            if (DEBUG_MODE)
+                debugCanvas.style.display = visible ? 'block' : 'none';
         },
         compositeMaterial : compositeMaterial,
         brightPassMaterial: brightPassMaterial,
