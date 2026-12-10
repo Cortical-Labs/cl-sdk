@@ -602,6 +602,11 @@ class LayoutHandler {
         // Setup interaction overlay
         this.setupInteractionOverlay(wrapper);
 
+        // Scroll the panel to the bottom so the newly added visualiser is visible
+        requestAnimationFrame(() => {
+            panel.scrollTop = panel.scrollHeight;
+        });
+
         // Force iframe to resize after being moved
         // Use requestAnimationFrame to ensure the DOM has updated
         requestAnimationFrame(() => {

@@ -13,6 +13,8 @@ def _analyse_lempel_ziv_complexity(
     """
     See RecordingView.analyse_lempel_ziv_complexity()
     """
+    if bin_size_sec <= 0:
+        raise ValueError("bin_size_sec must be greater than zero")
     sampling_frequency = recording._analysis_cache.metadata.sampling_frequency
     bin_size_frames    = max(1, int(round(bin_size_sec * sampling_frequency)))
     spike_count_array  = recording._analysis_cache.get_spike_count_per_time_bin(

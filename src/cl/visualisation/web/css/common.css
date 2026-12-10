@@ -1,0 +1,68 @@
+/* Shared foundation for SDK, web-console, and app-hosted pages. Keep
+   host-specific layout and theme rules in their owning stylesheets. */
+:root {
+    --cl-font-family: -apple-system, system-ui, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Oxygen,Ubuntu,Cantarell,"Liberation Sans","DejaVu Sans","Apple Color Emoji","Segoe UI Emoji", "Segoe UI Symbol", Arial, sans-serif;
+    --cl-font-weight: 400;
+    --cl-font-weight-semi-bold: 500;
+    --cl-font-weight-bold: 700;
+    --cl-font-weight-light: 300;
+
+    --font-small: 13px;
+    --font-medium: 15px;
+    --font-large: 17px;
+    --button-height: 34px;
+    --link-color: #51688c;
+    --link-hover-color: #4168b1;
+    --link-visited-color: #51688c;
+
+    --input-bg: #ffffff;
+    --description-color: #666;
+    --disabled-bg: #ccc;
+    --list-item-bg: #f0f0f0;
+    --canvas-bg: black;
+    --select-arrow: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23343a40' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+    --panel-bg: rgba(255, 255, 255, 0.0);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --link-color: #7fa8d4;
+        --link-hover-color: #9bc2ed;
+        --link-visited-color: #7fa8d4;
+
+        --input-bg: #2a2a2a;
+        --description-color: #aaa;
+        --disabled-bg: #444;
+        --list-item-bg: #2a2a2a;
+        --select-arrow: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23e0e0e0' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+        --panel-bg: rgba(255, 255, 255, 0.01);
+    }
+}
+
+/* Include borders and padding in declared dimensions across every host. */
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+html {
+    font-family: var(--cl-font-family);
+    font-weight: var(--cl-font-weight);
+}
+
+body {
+    margin: 0;
+    padding: 0;
+}
+
+/* Ensure that all text elements use the same font family and weight. */
+body, button, input, select, textarea, optgroup, option, legend, p {
+    font-family: var(--cl-font-family);
+    font-weight: var(--cl-font-weight);
+}
+
+[hidden],
+.hidden {
+    display: none !important;
+}

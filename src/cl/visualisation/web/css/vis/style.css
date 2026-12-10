@@ -1,0 +1,773 @@
+@import "../mea/components.css";
+
+:root {
+    --mea-2d-virtual-grid-width: 0;
+    --mea-2d-virtual-grid-aspect-ratio: 16 / 9;
+    --mea-2d-side-padding: 0px;
+    --page-colour: #000;
+    --page-background-colour: #f9f9f9;
+    --page-background-colour-alt: #ffffff;
+    --grid-colour: #ddd;
+    --electrode-background-colour: #fff;
+    --electrode-min-max-colour: #4c4c4c;
+    --electrode-3d-min-max-colour: #cbcbcb;
+    --electrode-3d-cell-outline-colour: #cccccc;
+    --electrode-spike-indicator-colour: #000000;
+    --electrode-spike-fill-colour: #78ff5e;
+    --electrode-spike-flash-colour: #ddd;
+    --electrode-tile-border: rgba(0, 0, 0, 0.08);
+    --electrode-tile-shadow: 0 1px 4px rgba(0, 0, 0, 0.10);
+    --electrode-spike-glow-colour: rgba(120, 255, 94, 0.40);
+    --electrode-stim-glow-colour: rgba(70, 160, 255, 0.55);
+    --electrode-stim-colour: #000000;
+    --electrode-stim-fill-colour: #41ffff;
+    --canvas-3d-filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.2));
+    --link-colour: rgb(0, 191, 255);
+    --button-background-colour: #f0f0f0af;
+    --button-hover-background-colour: #e0e0e0af;
+    --button-border-colour: #ccc;
+    --input-background-colour: #fff;
+    --input-border-colour: #ccc;
+    --input-focus-border-colour: rgb(0, 191, 255);
+    --checkbox-checked-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='black' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M4 8l3 3 5-5'/%3e%3c/svg%3e");
+    --header-bg-colour: #f9f9f9bf;
+    --zoom-slider-bg: rgba(0, 0, 0, 0.2);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --page-colour: rgb(224, 224, 224);
+        --page-background-colour: #1a1a1a;
+        --page-background-colour-alt: #262626;
+        --grid-colour: #444;
+        --electrode-background-colour: #000;
+        --electrode-min-max-colour: #e0e0e0;
+        --electrode-3d-min-max-colour: #b0b0b0;
+        --electrode-3d-cell-outline-colour: #bbbbbb;
+        --electrode-spike-indicator-colour: #48ff00;
+        --electrode-spike-fill-colour: #48ff00;
+        --electrode-spike-flash-colour: #404040;
+        --electrode-tile-border: rgba(255, 255, 255, 0.10);
+        --electrode-tile-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+        --electrode-spike-glow-colour: rgba(72, 255, 0, 0.35);
+        --electrode-stim-glow-colour: rgba(0, 180, 255, 0.50);
+        --electrode-stim-colour: #00ffff;
+        --electrode-stim-fill-colour: #00ffff;
+        --canvas-3d-filter: none;
+        --link-colour: rgb(0, 191, 255);
+        --button-background-colour: #2a2a2aaf;
+        --button-hover-background-colour: #3a3a3aaf;
+        --button-border-colour: #444;
+        --input-background-colour: #1e1e1e;
+        --input-border-colour: #444;
+        --input-focus-border-colour: rgb(0, 191, 255);
+        --checkbox-checked-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='white' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M4 8l3 3 5-5'/%3e%3c/svg%3e");
+        --header-bg-colour: #1a1a1a7f;
+        --zoom-slider-bg: rgba(255, 255, 255, 0.2);
+    }
+}
+
+input[type="number"]::-webkit-inner-spin-button {
+    filter: invert(1);
+}
+
+html {
+    overflow: hidden;
+    background-color: var(--page-background-colour);
+}
+
+body {
+    height: 100dvh;
+    overflow: hidden;
+    overscroll-behavior: contain;
+    color: var(--page-colour);
+    background: var(--page-background-colour);
+}
+
+header {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 10;
+    padding: 13px;
+    text-align: center;
+    font-size: 1em;
+    background: linear-gradient(var(--header-bg-colour), var(--header-bg-colour), transparent);
+
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+}
+
+#visibleRangeDiv {
+    /* margin-top: 16px; */
+    margin-right: 5px;
+    display: inline;
+}
+
+main {
+    position: fixed;
+    inset: 0;
+    overflow: visible !important;
+    background: linear-gradient(var(--page-background-colour), var(--page-background-colour), var(--page-background-colour-alt));
+}
+
+a {
+    color: var(--link-colour);
+}
+
+header div a {
+    margin: 4px;
+}
+
+input:not([type="range"]),
+button,
+textarea,
+select {
+    font: inherit;
+    color: var(--page-colour);
+    background-color: var(--input-background-colour);
+    border: 1px solid var(--button-border-colour);
+    border-radius: 4px;
+    padding: 4px 8px;
+}
+
+button {
+    cursor: pointer;
+    background-color: var(--button-background-colour);
+    backdrop-filter: blur(5px);
+    margin-right: 4px;
+    font-size: 0.95em;
+}
+
+button:hover {
+    background-color: var(--button-hover-background-colour);
+}
+
+input:not([type="range"]):focus,
+button:focus,
+textarea:focus,
+select:focus {
+    outline: none;
+    border-color: var(--input-focus-border-colour);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--input-focus-border-colour) 25%, transparent);
+}
+
+input[type="number"] {
+    backdrop-filter: blur(5px);
+}
+
+input[type="number"]::-webkit-inner-spin-button {
+    opacity: 0.5;
+    cursor: pointer;
+}
+
+input[type="number"]::-webkit-inner-spin-button:hover {
+    opacity: 1;
+}
+
+.vis-checkbox {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    margin-right: 8px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    width: 18px;
+    height: 18px;
+    min-width: 18px;
+    margin: 0;
+    padding: 0;
+    position: relative;
+    cursor: pointer;
+    background-color: var(--input-background-colour);
+    border-radius: 4px;
+    vertical-align: text-bottom;
+    align-self: center;
+}
+
+input[type="checkbox"]+label {
+    cursor: pointer;
+    margin-right: 8px;
+}
+
+input[type="checkbox"]:checked {
+    border-color: var(--page-color);
+    background-image: var(--checkbox-checked-image);
+    background-size: 80%;
+    background-repeat: no-repeat;
+    background-position: center;
+}
+
+input[type="checkbox"]:checked::before {
+    content: none;
+}
+
+#visible-range {
+    width: 6em;
+    text-align: center;
+}
+
+#mea-grid {
+    position: relative;
+    z-index: 0;
+    margin: 0 auto;
+    padding: 1px;
+    background-color: var(--grid-colour);
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    grid-template-rows: repeat(8, 1fr);
+    column-gap: 1px;
+    row-gap: 1px;
+    -webkit-user-select: none;
+    user-select: none;
+}
+
+#mea-grid>div {
+    overflow: hidden;
+}
+
+#mea-grid>div>canvas {
+    display: block;
+    width: 100%;
+    background-color: var(--electrode-background-colour);
+    image-rendering: pixelated;
+}
+
+/* WebGL2 draws every electrode into one atlas. Transparent tile wrappers stay
+   above it for borders, glows, tooltips, and pointer interaction. The original
+   canvases remain in the DOM and become visible automatically on context loss. */
+#mea-grid>.mea-2d-webgl-canvas {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    display: block;
+    pointer-events: none;
+    background: transparent;
+}
+
+#mea-grid>.mea-2d-debug-canvas {
+    position: absolute;
+    z-index: 3;
+    display: none;
+    pointer-events: none;
+    background: transparent;
+    image-rendering: auto;
+}
+
+#mea-grid.webgl-2d>.mea-2d-debug-canvas {
+    display: block;
+}
+
+#mea-grid.webgl-2d>div {
+    position: relative;
+    z-index: 2;
+    background: transparent;
+}
+
+#mea-grid.webgl-2d>div>canvas {
+    visibility: hidden;
+}
+
+#renderer {
+    position: fixed;
+    inset: 0;
+    overflow: visible !important;
+    z-index: 0;
+    -webkit-user-select: none;
+    user-select: none;
+}
+
+@keyframes spike-flash {
+    0% {
+        background-color: var(--electrode-spike-flash-colour);
+    }
+
+    100% {
+        background-color: var(--electrode-background-colour)
+    }
+}
+
+.spike-flash {
+    animation-name: spike-flash;
+    animation-duration: 0.25s;
+    animation-timing-function: ease-out;
+}
+
+@keyframes tile-glow-fade {
+    0% {
+        opacity: 1;
+    }
+
+    100% {
+        opacity: 0;
+    }
+}
+
+[data-theme="dark"] #enter-dark-mode {
+    display: none;
+}
+
+[data-theme="light"] #enter-light-mode {
+    display: none;
+}
+
+#zoom-control {
+    position: absolute;
+    top: 50%;
+    right: 24px;
+    transform: translateY(-50%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 16px;
+    padding: 16px 12px;
+    background: rgba(255, 255, 255, 0.1);
+    backdrop-filter: blur(20px);
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.1);
+    z-index: 1000;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.3s ease, transform 0.3s ease;
+}
+
+#zoom-control.visible {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+#zoom-control.hide {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.zoom-icon {
+    color: var(--text-color);
+    opacity: 0.7;
+}
+
+#zoom-slider {
+    writing-mode: vertical-lr;
+    direction: rtl;
+    width: 4px;
+    height: 200px;
+    appearance: none;
+    -webkit-appearance: none;
+    background: var(--zoom-slider-bg);
+    border-radius: 2px;
+    outline: none;
+    cursor: pointer;
+}
+
+#zoom-slider::-webkit-slider-thumb {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: #ffffff;
+    cursor: pointer;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    transition: transform 0.15s ease;
+}
+
+#zoom-slider::-webkit-slider-thumb:hover {
+    transform: scale(1.1);
+}
+
+#zoom-slider::-moz-range-thumb {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: #ffffff;
+    cursor: pointer;
+    border: none;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    transition: transform 0.15s ease;
+}
+
+#zoom-slider::-moz-range-thumb:hover {
+    transform: scale(1.1);
+}
+
+/* WebGL error message styles */
+#webgl-error {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 100px 20px 40px 20px;
+    max-width: 500px;
+    margin: 0 auto;
+    height: 100%;
+    color: var(--page-colour);
+}
+
+#webgl-error .webgl-error-icon {
+    color: #ff6b6b;
+    margin-bottom: 16px;
+    opacity: 0.8;
+}
+
+#webgl-error h2 {
+    margin: 0 0 16px 0;
+    font-size: 1.5em;
+    font-weight: var(--cl-font-weight-bold);
+}
+
+#webgl-error p {
+    margin: 8px 0;
+    line-height: 1.5;
+    opacity: 0.85;
+}
+
+#webgl-error ul {
+    text-align: left;
+    margin: 12px 0;
+    padding-left: 24px;
+    opacity: 0.8;
+}
+
+#webgl-error ul li {
+    margin: 6px 0;
+    line-height: 1.4;
+}
+
+#webgl-error .webgl-error-details {
+    font-family: monospace;
+    font-size: 0.85em;
+    background: rgba(128, 128, 128, 0.15);
+    padding: 8px 12px;
+    border-radius: 6px;
+    margin-top: 16px;
+    word-break: break-word;
+    opacity: 0.7;
+}
+
+#webgl-error .webgl-error-help {
+    margin-top: 20px;
+    padding: 12px 16px;
+    background: rgba(0, 191, 255, 0.1);
+    border-radius: 8px;
+    border: 1px solid rgba(0, 191, 255, 0.2);
+}
+
+/* Snackbar notification styles */
+#snackbar-container {
+    position: fixed;
+    /* env() covers direct access; --snackbar-bottom-inset is relayed from the
+       parent page when /vis is embedded in an iframe (env() is 0 in iframes). */
+    bottom: calc(24px + env(safe-area-inset-bottom, 0px) + var(--snackbar-bottom-inset, 0px));
+    left: 50%;
+    transform: translateX(-50%);
+    pointer-events: none;
+    z-index: 2100;
+}
+
+.snackbar {
+    display: inline-block;
+    pointer-events: auto;
+    padding: 12px 20px;
+    background-color: #1111119f;
+    backdrop-filter: blur(10px);
+    color: #ffffff;
+    border-radius: 8px;
+    font-size: 0.95em;
+    width: max-content;
+    max-width: 90vw;
+    min-width: 250px;
+    word-wrap: break-word;
+    white-space: pre-wrap;
+    box-shadow: 0 0px 12px rgba(0, 0, 0, 0.3);
+    animation: snackbar-fade-in 0.3s ease-out forwards;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    pointer-events: none;
+}
+
+.snackbar.fade-out {
+    animation: snackbar-fade-out 0.3s ease-out forwards;
+}
+
+@keyframes snackbar-fade-in {
+    from {
+        opacity: 0;
+    }
+    to {
+        opacity: 1;
+    }
+}
+
+@keyframes snackbar-fade-out {
+    from {
+        opacity: 1;
+    }
+    to {
+        opacity: 0;
+    }
+}
+
+@media (prefers-color-scheme: dark) {
+    .snackbar {
+        background-color: #ffffffaf;
+        color: #000000;
+        box-shadow: 0 0px 12px rgba(0, 0, 0, 0.5);
+    }
+}
+
+@media (any-hover: none) and (any-pointer: coarse) {
+    :root {
+        --mea-2d-virtual-grid-width: 1280;
+        --mea-2d-virtual-grid-aspect-ratio: 1 / 1;
+        --mea-2d-side-padding: 5px;
+    }
+
+    .snackbar {
+        padding: 8px 12px;
+        font-size: 0.7em;
+        max-width: 95lvw;
+    }
+
+    #mea-grid {
+        background: transparent;
+        padding: 0;
+        column-gap: 5px;
+        row-gap: 5px;
+    }
+
+    #mea-grid>div {
+        position: relative;
+        border-radius: 10px;
+        border: 1px solid var(--electrode-tile-border);
+        background: var(--electrode-background-colour);
+        box-shadow: var(--electrode-tile-shadow);
+        overflow: visible;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+        transition: transform 0.12s ease, box-shadow 0.12s ease;
+    }
+
+    #mea-grid>div::before {
+        content: '';
+        position: absolute;
+        inset: 0;
+        z-index: 1;
+        border-radius: inherit;
+        opacity: 0;
+        pointer-events: none;
+    }
+
+    #mea-grid>div:active {
+        transform: scale(0.96);
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+    }
+
+    #mea-grid>div.spike-glow,
+    #mea-grid>div.stim-glow {
+        z-index: 2;
+    }
+
+    #mea-grid>div.spike-glow::before {
+        box-shadow: 0 0 8px 0 var(--electrode-spike-glow-colour);
+        animation: tile-glow-fade 0.45s ease-out;
+        will-change: opacity;
+    }
+
+    #mea-grid>div.stim-glow::before {
+        box-shadow: 0 0 12px 1px var(--electrode-stim-glow-colour);
+        animation: tile-glow-fade 0.45s ease-out;
+        will-change: opacity;
+    }
+
+    /* Tooltips don't behave well on touch; disable them entirely. */
+    #mea-grid>div[data-tooltip]:after {
+        display: none !important;
+        content: none !important;
+    }
+
+    #mea-grid>div>canvas {
+        height: 100%;
+        border-radius: inherit;
+        image-rendering: auto;
+    }
+}
+
+@media (min-width: 761px) {
+    header .buttons {
+        padding: 5px 0;
+    }
+}
+
+@media (max-width: 760px) {
+    header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        padding: 8px 10px;
+        font-size: 0.95em;
+    }
+
+    header button,
+    header input:not([type="range"]):not([type="checkbox"]),
+    header select {
+        min-height: 36px;
+    }
+
+    .vis-checkbox {
+        margin-right: 0;
+    }
+
+    .vis-checkbox input[type="checkbox"] {
+        width: 18px;
+        height: 18px;
+        min-height: 18px !important;
+    }
+
+    #visibleRangeDiv {
+        display: flex;
+        flex: 1 1 100%;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 6px 8px;
+        margin-right: 0;
+    }
+
+    #visibleRangeDiv .single-field {
+        width: 124px !important;
+    }
+
+    #visible_range_in {
+        flex: 1 1 180px;
+        min-width: 160px;
+        max-width: 100%;
+    }
+
+    main {
+        min-height: 0;
+    }
+
+    #zoom-control {
+        right: 10px;
+        gap: 10px;
+        padding: 12px 8px;
+        border-radius: 12px;
+    }
+
+    #zoom-slider {
+        height: 150px;
+    }
+}
+
+/* The compact control layout is selected from the rendered toolbar width.
+   Touch-only affordances remain in the any-pointer media query above. */
+html[data-visualiser-layout="compact"] header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 8px 10px;
+    font-size: 0.95em;
+}
+
+html[data-visualiser-layout="compact"] header button,
+html[data-visualiser-layout="compact"] header input:not([type="range"]):not([type="checkbox"]),
+html[data-visualiser-layout="compact"] header select {
+    min-height: 36px;
+}
+
+html[data-visualiser-layout="compact"] .vis-checkbox {
+    margin-right: 0;
+}
+
+html[data-visualiser-layout="compact"] .vis-checkbox input[type="checkbox"] {
+    width: 18px;
+    height: 18px;
+    min-height: 18px !important;
+}
+
+html[data-visualiser-layout="compact"] #visibleRangeDiv {
+    display: flex;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px 8px;
+    margin-right: 0;
+}
+
+html[data-visualiser-layout="compact"] #visibleRangeDiv .single-field {
+    width: 124px !important;
+}
+
+html[data-visualiser-layout="compact"] #visible_range_in {
+    flex: 1 1 180px;
+    min-width: 160px;
+    max-width: 100%;
+}
+
+html[data-visualiser-layout="compact"] main {
+    min-height: 0;
+}
+
+html[data-visualiser-layout="compact"] #zoom-control {
+    right: 10px;
+    gap: 10px;
+    padding: 12px 8px;
+    border-radius: 12px;
+}
+
+html[data-visualiser-layout="compact"] #zoom-slider {
+    height: 150px;
+}
+
+/* Keep the desktop toolbar measurable after the visible toolbar changes to
+   flex wrapping. This element is hidden offscreen and never participates in
+   accessibility or pointer interaction. */
+div.visualiser-layout-measurer {
+    position: fixed !important;
+    inset: -100000px auto auto -100000px !important;
+    z-index: -1 !important;
+    display: block !important;
+    width: max-content !important;
+    max-width: none !important;
+    min-width: max-content !important;
+    padding: 13px !important;
+    overflow: visible !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+    white-space: nowrap !important;
+    font-size: 1em !important;
+}
+
+html[data-visualiser-layout="compact"] div.visualiser-layout-measurer #visibleRangeDiv {
+    display: inline !important;
+    flex: none !important;
+    flex-wrap: nowrap !important;
+    gap: normal !important;
+    margin-right: 5px !important;
+}
+
+html[data-visualiser-layout="compact"] div.visualiser-layout-measurer #visibleRangeDiv .single-field {
+    width: 140px !important;
+}
+
+html[data-visualiser-layout="compact"] div.visualiser-layout-measurer #visible_range_in {
+    flex: none !important;
+    min-width: 0 !important;
+    max-width: none !important;
+}

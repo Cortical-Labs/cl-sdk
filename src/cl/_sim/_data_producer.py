@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 
 from ._base_producer import BaseProducer, BaseProducerWorker
-from ._data_buffer import SPIKE_SAMPLES_TOTAL, BufferHeader, SpikeRecord
+from ._data_buffer import DEFAULT_FRAMES_PER_SECOND, SPIKE_SAMPLES_TOTAL, BufferHeader, SpikeRecord
 from ..sim._data_source import (
     DataSourceBatch,
     DataSourceSpike,
@@ -34,7 +34,7 @@ from ._subprocess import PopenProcess
 
 _logger = logging.getLogger("cl.producer")
 
-DEFAULT_TICK_RATE_HZ                     = 5000         # 5kHz producer rate (2ms ticks, 5 frames/tick at 25kHz)
+MIN_PRODUCER_ADAPTIVE_POLL_RATE_HZ       = 100          # Allow producer to reduce poll rate if user requests a longer blocking read
 DEFAULT_ACCELERATED_MAX_FRAMES_PER_BATCH = 1024
 STALE_THRESHOLD_NS                       = 200_000_000  # 200ms
 ACCELERATED_WAIT_SPIN_POLLS              = 64
@@ -114,9 +114,14 @@ class DataProducerWorker(BaseProducerWorker):
 
         assert self._buffer is not None, "Data buffer not initialized"
 
-        self._buffer.producer_ready = True
-        start_wall_ns               = time.perf_counter_ns()
-        tick_count                  = 0
+        self._buffer.producer_ready           = True
+        start_wall_ns                         = time.perf_counter_ns()
+        timing_start_timestamp                = self._current_timestamp
+        tick_count                            = 0
+        max_adaptive_frame_count_per_batch    = max(
+            self._frames_per_tick,
+            self._frames_per_second // MIN_PRODUCER_ADAPTIVE_POLL_RATE_HZ
+        )
 
         # Bind hot header accessors once. The accelerated spin loop reads these
         # tens of times per tick; going through the Python @property + numpy
@@ -133,8 +138,9 @@ class DataProducerWorker(BaseProducerWorker):
         while self._running:
             if header_buf[pause_off]:
                 time.sleep(0.01)
-                start_wall_ns = time.perf_counter_ns()
-                tick_count = 0
+                start_wall_ns          = time.perf_counter_ns()
+                timing_start_timestamp = self._current_timestamp
+                tick_count             = 0
                 continue
 
             if header_buf[shutdown_off]:
@@ -144,8 +150,7 @@ class DataProducerWorker(BaseProducerWorker):
             self._process_commands()
 
             if self._accelerated_time:
-                # In accelerated mode the main process drives requested_timestamp
-                # directly. Spin briefly on active requests to reduce scheduler
+                # In accelerated mode spin briefly on active requests to reduce scheduler
                 # handoff cost, then yield so idle accel mode does not burn a core.
                 requested_ts = int(requested_view[0])
                 spin_count   = 0
@@ -170,16 +175,38 @@ class DataProducerWorker(BaseProducerWorker):
                 while self._check_heartbeat_stale():
                     time.sleep(0.01)
 
-            from_ts     = self._current_timestamp
-            frame_count = self._frames_per_tick
+            # Work out how many frames (frame_count) to advance this iteration
+            from_ts       = self._current_timestamp
+            requested_ts  = int(requested_view[0])
+            remain_frames = requested_ts - from_ts
+            frame_count   = self._frames_per_tick
             if self._accelerated_time:
                 frame_count = min(
                     self._accelerated_max_frames_per_batch,
-                    requested_ts - from_ts,
+                    remain_frames,
                 )
-                if frame_count <= 0:
+                if remain_frames <= 0:
                     continue
+            else:
+                # Adaptive polling optimisation to reducing poll rate
+                # in the case where the user has requested a large blocking read
+                adaptive_frames = max(min(remain_frames, max_adaptive_frame_count_per_batch), self._frames_per_tick)
+                if remain_frames >= adaptive_frames:
+                    frame_count = adaptive_frames
             to_ts = from_ts + frame_count
+
+            # Ensure stims for the requested read period has been written to buffer
+            # that they can be used by the data
+            if to_ts <= requested_ts:
+                while int(buf._hdr_stim_write_ts[0]) < to_ts:
+                    if header_buf[shutdown_off]:
+                        _logger.info("Producer received shutdown signal while waiting for stims")
+                        self._running = False
+                        break
+                    time.sleep(0)
+
+                if not self._running:
+                    break
 
             self._deliver_stims_to_source(to_ts)
             batch  = self._read_source_batch(from_ts, frame_count)
@@ -190,12 +217,33 @@ class DataProducerWorker(BaseProducerWorker):
             self._buffer.write_frames_validated(frames, from_ts)
 
             if not self._accelerated_time:
-                self.sleep_until_next_tick(start_wall_ns, tick_count)
+                self._sleep_until_frame_deadline(
+                    start_wall_ns    = start_wall_ns,
+                    start_timestamp  = timing_start_timestamp,
+                    current_timestamp = from_ts,
+                )
 
             self._current_timestamp = to_ts
             tick_count += 1
 
         self.cleanup()
+
+    def _sleep_until_frame_deadline(
+        self,
+        start_wall_ns    : int,
+        start_timestamp  : int,
+        current_timestamp: int,
+    ) -> None:
+        """Sleep until the frame-derived wall-clock deadline."""
+        elapsed_frames = current_timestamp - start_timestamp
+        target_wall_ns = start_wall_ns + (
+            elapsed_frames * 1_000_000_000 // self._frames_per_second
+        )
+        now_ns   = time.perf_counter_ns()
+        sleep_ns = target_wall_ns - now_ns
+
+        if sleep_ns > 0:
+            time.sleep(sleep_ns * 1e-9)
 
     def open_data_source(self) -> None:
         """Instantiate and open the configured data source."""
@@ -326,7 +374,8 @@ class DataProducerWorker(BaseProducerWorker):
     @staticmethod
     def _spike_to_record(spike: DataSourceSpike) -> SpikeRecord:
         if spike.samples is None:
-            samples = np.zeros(SPIKE_SAMPLES_TOTAL, dtype=np.float32)
+            samples           = np.zeros(SPIKE_SAMPLES_TOTAL, dtype=np.float32)
+            samples_available = False
         else:
             samples = np.asarray(spike.samples, dtype=np.float32)
             if samples.shape != (SPIKE_SAMPLES_TOTAL,):
@@ -335,11 +384,12 @@ class DataProducerWorker(BaseProducerWorker):
                 )
             if not samples.flags.c_contiguous:
                 samples = np.ascontiguousarray(samples)
+            samples_available = True
 
         channel_mean_sample = (
             float(spike.channel_mean_sample)
             if spike.channel_mean_sample is not None
-            else float(np.mean(samples))
+            else float(np.mean(samples)) if samples_available else float("nan")
         )
 
         return SpikeRecord(
@@ -347,6 +397,7 @@ class DataProducerWorker(BaseProducerWorker):
             channel             = int(spike.channel),
             channel_mean_sample = channel_mean_sample,
             samples             = samples,
+            samples_available   = samples_available,
         )
 
     def _check_heartbeat_stale(self) -> bool:
@@ -391,7 +442,7 @@ class DataProducer(BaseProducer):
         channel_count     : int,
         frames_per_second : int,
         duration_frames   : int,
-        tick_rate_hz      : int  = DEFAULT_TICK_RATE_HZ,
+        tick_rate_hz      : int  = DEFAULT_FRAMES_PER_SECOND,
         accelerated_time  : bool = False,
     ):
         """
@@ -403,7 +454,7 @@ class DataProducer(BaseProducer):
             channel_count     : Number of channels
             frames_per_second : Buffer sample rate (25kHz)
             duration_frames   : Total frames at buffer rate (25kHz)
-            tick_rate_hz      : Producer loop rate in Hz (default 5000)
+            tick_rate_hz      : Producer loop rate in Hz (default 25kHz)
             accelerated_time  : If True, run as fast as possible
         """
         super().__init__(

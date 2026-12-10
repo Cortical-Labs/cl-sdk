@@ -15,13 +15,21 @@ def _analyse_network_bursts(
     """
     sampling_frequency = recording._analysis_cache.metadata.sampling_frequency
     channel_count      = recording._analysis_cache.metadata.channel_count
-    duration_frames    = recording._analysis_cache.metadata.duration_frames
-    bin_size_frames    = int(bin_size_sec * sampling_frequency)
-    spike_train_array  = recording._analysis_cache.get_spike_train() # (channel_count, duration_frames)
-
+    if bin_size_sec <= 0:
+        raise ValueError("bin_size_sec must be greater than zero")
     if min_active_channels is None:
         min_active_channels = channel_count
-        assert min_active_channels is not None
+    else:
+        if min_active_channels < 1 or min_active_channels > channel_count:
+            raise ValueError("min_active_channels must be between 1 and the channel count")
+
+    minimum_timestamp = recording._analysis_cache._minimum_timestamp
+    maximum_timestamp = recording._analysis_cache._maximum_timestamp
+    duration_frames   = maximum_timestamp - minimum_timestamp
+    bin_size_frames   = int(bin_size_sec * sampling_frequency)
+    if bin_size_frames < 1:
+        raise ValueError("bin_size_sec must be at least one sample frame")
+    spike_train_array = recording._analysis_cache.get_spike_train() # (channel_count, duration_frames)
 
     # We use a single firing rate threshold for determining burst onset and offset
     # across all channels

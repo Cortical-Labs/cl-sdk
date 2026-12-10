@@ -53,13 +53,16 @@ then
 fi
 
 # Create and activate a publish venv
-$PYTHON -m venv .venv-publish
+"$PYTHON" -m venv .venv-publish
 source .venv-publish/bin/activate
 python -m pip install --upgrade pip
 python -m pip install --upgrade twine
 
-# And publish.
+# Check the distribution files before publishing.
 DIST_FILES_ONE_LINE=$(echo "$DIST_FILES" | tr '\n' ' ')
+python -m twine check $DIST_FILES_ONE_LINE
+
+# And then publish.
 python -m twine upload $DIST_FILES_ONE_LINE
 
 echo

@@ -20,7 +20,7 @@ import queue
 import signal
 import socket
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Final, override
 from urllib.parse import urlparse
@@ -28,8 +28,13 @@ from urllib.parse import urlparse
 import numpy as np
 import websockets as ws
 
-from ... import Spike, Stim
-from .._data_buffer import DataStreamEventRecord, SharedDataBuffer
+from ... import Spike, Stim, _LazySpikeSamples
+from ...sim._data_source import DEFAULT_UV_PER_SAMPLE_UNIT
+from .._data_buffer import (
+    DataStreamEventRecord,
+    SharedDataBuffer,
+    SpikeRecord,
+)
 from .._data_producer import STALE_THRESHOLD_NS
 from .._subprocess import IpcProcess, StdoutStatusWriter, read_ipc_message, start_ipc_command_reader
 from ._http_server import StaticHttpServer, find_available_port, BASE_HOST, BASE_WS_PORT
@@ -124,7 +129,12 @@ def _run_websocket_subprocess(
         _logger.info("Connected to shared buffer")
 
         # Create lightweight reader
-        reader = BufferReader(buffer, config.frames_per_second, config.channel_count)
+        reader = BufferReader(
+            buffer,
+            config.frames_per_second,
+            config.channel_count,
+            config.uV_per_sample_unit,
+        )
 
         # Create a modified WebSocket server that uses our reader
         server = SubprocessWebSocketServer(
@@ -153,13 +163,14 @@ def _run_websocket_subprocess(
 @dataclass
 class SubprocessConfig:
     """Configuration for WebSocket subprocess."""
-    buffer_name      : str
-    frames_per_second: int
-    channel_count    : int
-    port             : int
-    host             : str        = BASE_HOST
-    serve_vis        : bool       = True
-    web_directory    : str | None = None
+    buffer_name       : str
+    frames_per_second : int
+    channel_count     : int
+    uV_per_sample_unit: float
+    port              : int
+    host              : str        = BASE_HOST
+    serve_vis         : bool       = True
+    web_directory     : str | None = None
     app_html         : str | None = None
 
 @dataclass
@@ -254,11 +265,18 @@ class BufferReader:
     but operates directly on the shared memory buffer.
     """
 
-    def __init__(self, buffer: SharedDataBuffer, frames_per_second: int, channel_count: int):
-        self._buffer            = buffer
-        self._frames_per_second = frames_per_second
-        self._channel_count     = channel_count
-        self._frame_duration_us = 1_000_000 / frames_per_second
+    def __init__(
+        self,
+        buffer            : SharedDataBuffer,
+        frames_per_second : int,
+        channel_count     : int,
+        uV_per_sample_unit: float,
+    ):
+        self._buffer             = buffer
+        self._frames_per_second  = frames_per_second
+        self._channel_count      = channel_count
+        self._uV_per_sample_unit = uV_per_sample_unit
+        self._frame_duration_us  = 1_000_000 / frames_per_second
 
     @property
     def heartbeat_ns(self) -> int:
@@ -290,16 +308,31 @@ class BufferReader:
         to_ts         = from_timestamp + frame_count
         spike_records = self._buffer.read_spikes(from_timestamp, to_ts)
 
-        # Convert SpikeRecords to Spike objects for compatibility
-        return [
-            Spike(
-                timestamp           = s.timestamp,
-                channel             = s.channel,
-                channel_mean_sample = s.channel_mean_sample,
-                samples             = s.samples,
+        return [self._spike_from_record(record) for record in spike_records]
+
+    def _spike_from_record(self, record: SpikeRecord) -> Spike:
+        """Create a public spike from an eager or deferred waveform source."""
+        samples = (
+            record.samples
+            if record.samples_available
+            else self._make_spike_samples_loader(record)
+        )
+        return Spike(
+            timestamp           = record.timestamp,
+            channel             = record.channel,
+            channel_mean_sample = record.channel_mean_sample,
+            samples             = samples,
+        )
+
+    def _make_spike_samples_loader(self, record: SpikeRecord) -> _LazySpikeSamples:
+        """Create a source that waits for and reads one spike waveform."""
+        def load_samples() -> tuple[float, np.ndarray]:
+            return record._load_samples(
+                buffer             = self._buffer,
+                uV_per_sample_unit = self._uV_per_sample_unit,
             )
-            for s in spike_records
-        ]
+
+        return _LazySpikeSamples(load_samples)
 
     def read_stims(self, from_timestamp: int, to_timestamp: int) -> list[Stim]:
         """Read stims from buffer."""
@@ -330,11 +363,20 @@ class BufferReader:
         """Get the requested timestamp used by accelerated-time producers."""
         return self._buffer.requested_timestamp
 
+    @property
+    def playback_end_timestamp(self) -> int:
+        return self._buffer.playback_end_timestamp
+
+    @property
+    def playback_applied_seek_sequence(self) -> int:
+        return self._buffer.playback_applied_seek_sequence
+
 class OverviewProtocol:
     """Protocol for the /_/ws/overview WebSocket endpoint."""
 
     RESET : Final = "reset"
     STATUS: Final = "status"
+    REPLY : Final = "reply"
 
     @staticmethod
     def make_reset(analysis_ms: int, channel_mean: list[float], channel_stddev: list[float], playback_speed: float = 1.0, is_paused: bool = False) -> str:
@@ -361,6 +403,13 @@ class OverviewProtocol:
             }
         )
 
+    @staticmethod
+    def make_reply(success: bool, message: str | None = None) -> str:
+        data: dict[str, str | bool] = {"success": success}
+        if message:
+            data["message"] = message
+        return _make_status(OverviewProtocol.REPLY, data)
+
 class LiveStreamingProtocol:
     """Protocol for the /_/ws/live_streaming WebSocket endpoint."""
 
@@ -379,8 +428,9 @@ class LiveStreamingProtocol:
     def make_reset(
         frames_per_second: int,
         *,
-        reset_visualiser: bool = True,
-        is_paused       : bool = False,
+        reset_visualiser: bool       = True,
+        is_paused       : bool       = False,
+        timestamp       : int | None = None,
     ) -> str:
         return _make_status(
             LiveStreamingProtocol.RESET,
@@ -388,16 +438,18 @@ class LiveStreamingProtocol:
                 "frames_per_second": frames_per_second,
                 "reset_visualiser" : reset_visualiser,
                 "is_paused"        : is_paused,
+                **({"timestamp": timestamp} if timestamp is not None else {}),
             }
         )
 
     @staticmethod
-    def make_timing(frames_per_second: int, *, is_paused: bool = False) -> str:
+    def make_timing(frames_per_second: int, *, is_paused: bool = False, timestamp: int | None = None) -> str:
         return _make_status(
             LiveStreamingProtocol.TIMING,
             {
                 "frames_per_second": frames_per_second,
                 "is_paused"        : is_paused,
+                **({"timestamp": timestamp} if timestamp is not None else {}),
             }
         )
 
@@ -554,6 +606,14 @@ class SubprocessWebSocketServer:
         self._data_stream_attributes: OrderedDict[str, dict] = OrderedDict()
         self._max_data_stream_attributes = 1000  # Limit to prevent unbounded growth
 
+        # Overview chunks are fixed at 5 ms, while playback reads can contain a
+        # fractional number of chunks. Keep the remainder across broadcasts so
+        # sub-1x playback does not lose data at every 50 ms boundary.
+        self._overview_pending_frames   : np.ndarray | None = None
+        self._overview_pending_frames_ts: int | None          = None
+        self._overview_pending_spikes   : list[Spike]          = []
+        self._overview_pending_stims    : list[Stim]           = []
+
         # Start web server if enabled
         if serve_vis:
             self._web_server = StaticHttpServer(websocket_host=host, websocket_port=port, host=host, app_html=app_html)
@@ -609,6 +669,7 @@ class SubprocessWebSocketServer:
             self._on_seek_detected,
             self._on_new_second,
             self._on_timing_changed,
+            on_initial_stats = self._on_initial_stats,
         )
 
         # Server options
@@ -800,8 +861,10 @@ class SubprocessWebSocketServer:
                     if action == "stimulate":
                         channel = data.get("channel", 0)
                         _logger.debug("Stimulate request for channel %d (ignored in subprocess)", channel)
+                        await client.send_text(OverviewProtocol.make_reply(True))
 
                     elif action == "reset":
+                        self._reset_overview_pending()
                         channel_mean, channel_stddev = self._live_reader.get_channel_stats()
                         await client.send_text(
                             OverviewProtocol.make_reset(
@@ -812,6 +875,10 @@ class SubprocessWebSocketServer:
                                 is_paused      = self._reader.get_is_paused(),
                             )
                         )
+                        await client.send_text(OverviewProtocol.make_reply(True))
+
+                    else:
+                        await client.send_text(OverviewProtocol.make_reply(False, "Unknown action"))
 
                 except json.JSONDecodeError:
                     pass
@@ -836,6 +903,7 @@ class SubprocessWebSocketServer:
                 effective_fps,
                 reset_visualiser = False,
                 is_paused        = self._reader.get_is_paused(),
+                timestamp        = self._reader.timestamp() if self._reader.playback_end_timestamp else None,
             )
             await client.send_text(reset_msg)
 
@@ -875,48 +943,42 @@ class SubprocessWebSocketServer:
         """Called by live reader when new frames are available."""
         await self._broadcast_frames(frames_ts, frames, spikes, stims, datastream_events)
 
-    def _on_seek_detected(self, reset_visualiser: bool = True) -> None:
+    async def _on_seek_detected(self, reset_visualiser: bool = True) -> None:
         """Called by live reader when a seek/jump is detected."""
 
-        # Get the running event loop
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
+        # Finish the reset before publishing frames from the new position.
+        await self._broadcast_seek_reset(reset_visualiser=reset_visualiser)
 
-        # Schedule reset broadcast (fire-and-forget with done callback to suppress exceptions)
-        task = asyncio.ensure_future(
-            self._broadcast_seek_reset(reset_visualiser=reset_visualiser),
-            loop=loop,
-        )
-        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+    async def _on_new_second(self) -> None:
+        """Publish periodic channel statistics before the next acquisition batch."""
+        await self._broadcast_status_update()
 
-    def _on_new_second(self) -> None:
-        """Called by live reader when one second (25000 frames) of new data has been accumulated."""
+    async def _on_initial_stats(self) -> None:
+        """Seed the activity baseline when playback first has measured samples."""
+        await self._broadcast_status_update(initial=True)
 
-        # Get the running event loop
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-
-        # Schedule status broadcast (fire-and-forget with done callback to suppress exceptions)
-        task = asyncio.ensure_future(self._broadcast_status_update(), loop=loop)
-        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
-
-    def _on_timing_changed(self, frames_per_second: int, is_paused: bool) -> None:
+    async def _on_timing_changed(self, frames_per_second: int, is_paused: bool) -> None:
         """Called by live reader when visual playback timing changes."""
 
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
+        await self._broadcast_timing_update(frames_per_second, is_paused)
+
+    async def _broadcast_timing_update(self, frames_per_second: int, is_paused: bool) -> None:
+        """Broadcast a speed change without resetting either visualisation queue."""
+        await self._broadcast_live_timing(frames_per_second, is_paused)
+
+        if not self._overview_clients:
             return
 
-        task = asyncio.ensure_future(
-            self._broadcast_live_timing(frames_per_second, is_paused),
-            loop = loop,
+        channel_mean, channel_stddev = self._live_reader.get_channel_stats()
+        status_msg = OverviewProtocol.make_status(
+            channel_mean,
+            channel_stddev,
+            playback_speed = self._reader.get_playback_speed(),
+            is_paused      = self._reader.get_is_paused(),
         )
-        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        for client in list(self._overview_clients):
+            with contextlib.suppress(Exception):
+                await client.send_text(status_msg)
 
     async def _broadcast_live_timing(self, frames_per_second: int, is_paused: bool) -> None:
         """Broadcast live-stream timing without clearing visualisation state."""
@@ -924,6 +986,7 @@ class SubprocessWebSocketServer:
         timing_msg = LiveStreamingProtocol.make_timing(
             frames_per_second,
             is_paused = is_paused,
+            timestamp = self._reader.timestamp() if getattr(self._reader, "playback_end_timestamp", 0) else None,
         )
         for client in list(self._live_streaming_clients):
             with contextlib.suppress(Exception):
@@ -932,6 +995,7 @@ class SubprocessWebSocketServer:
     async def _broadcast_seek_reset(self, reset_visualiser: bool = True) -> None:
         """Broadcast reset messages to all clients after a seek."""
         _logger.debug("Broadcasting seek reset to clients")
+        self._reset_overview_pending()
 
         # Get updated channel stats
         channel_mean, channel_stddev = self._live_reader.get_channel_stats()
@@ -950,6 +1014,7 @@ class SubprocessWebSocketServer:
             effective_fps,
             reset_visualiser = reset_visualiser,
             is_paused        = is_paused,
+            timestamp        = self._reader.timestamp() if getattr(self._reader, "playback_end_timestamp", 0) else None,
         )
         for client in list(self._live_streaming_clients):
             with contextlib.suppress(Exception):
@@ -963,7 +1028,7 @@ class SubprocessWebSocketServer:
                     with contextlib.suppress(Exception):
                         await client.send_text(message)
 
-    async def _broadcast_status_update(self) -> None:
+    async def _broadcast_status_update(self, *, initial: bool = False) -> None:
         """Broadcast status update with channel means and stddevs to overview clients."""
         _logger.debug("Broadcasting status update to overview clients")
 
@@ -971,7 +1036,10 @@ class SubprocessWebSocketServer:
         channel_mean, channel_stddev = self._live_reader.get_channel_stats()
 
         # Send status message to overview clients only
-        status_msg = OverviewProtocol.make_status(
+        make_message = OverviewProtocol.make_reset if initial else OverviewProtocol.make_status
+        initial_args = (ANALYSIS_SIZE_MS,) if initial else ()
+        status_msg = make_message(
+            *initial_args,
             channel_mean,
             channel_stddev,
             playback_speed = self._reader.get_playback_speed(),
@@ -994,6 +1062,8 @@ class SubprocessWebSocketServer:
             # Broadcast to overview clients
             if self._overview_clients:
                 await self._broadcast_overview(frames_ts, frames, spikes, stims)
+            else:
+                self._reset_overview_pending()
 
             # Broadcast to live streaming clients
             if self._live_streaming_clients:
@@ -1010,10 +1080,19 @@ class SubprocessWebSocketServer:
     ) -> None:
         """Broadcast to overview clients."""
 
+        self._append_overview_pending(frames_ts, frames, spikes, stims)
+        pending_frames    = self._overview_pending_frames
+        pending_frames_ts = self._overview_pending_frames_ts
+        pending_spikes    = self._overview_pending_spikes
+        pending_stims     = self._overview_pending_stims
+
+        if pending_frames is None or pending_frames_ts is None:
+            return
+
         fps = self._reader.get_frames_per_second()
         analysis_size_frames = fps * ANALYSIS_SIZE_MS // 1000
-        chunk_count          = len(frames) // analysis_size_frames
-        channel_count        = frames.shape[1]
+        chunk_count          = len(pending_frames) // analysis_size_frames
+        channel_count        = pending_frames.shape[1]
 
         if chunk_count == 0:
             return
@@ -1022,33 +1101,33 @@ class SubprocessWebSocketServer:
         payload = np.empty((chunk_count, channel_count, 3), dtype=np.int16)
 
         chunk_frames_offset = 0
-        chunk_start_ts      = frames_ts
+        chunk_start_ts      = pending_frames_ts
         spike_offset        = 0
         stim_offset         = 0
 
         for i in range(chunk_count):
-            chunk_frames = frames[chunk_frames_offset:chunk_frames_offset + analysis_size_frames]
+            chunk_frames = pending_frames[chunk_frames_offset:chunk_frames_offset + analysis_size_frames]
             chunk_end_ts = chunk_start_ts + analysis_size_frames
 
             min_values = np.min(chunk_frames, axis=0)
             max_values = np.max(chunk_frames, axis=0)
             flags      = np.zeros(channel_count, dtype=np.int16)
 
-            while spike_offset < len(spikes) and spikes[spike_offset].timestamp < chunk_start_ts:
+            while spike_offset < len(pending_spikes) and pending_spikes[spike_offset].timestamp < chunk_start_ts:
                 spike_offset += 1
 
-            while spike_offset < len(spikes):
-                spike = spikes[spike_offset]
+            while spike_offset < len(pending_spikes):
+                spike = pending_spikes[spike_offset]
                 if spike.timestamp >= chunk_end_ts:
                     break
                 flags[spike.channel] |= FLAG_HAS_SPIKE
                 spike_offset += 1
 
-            while stim_offset < len(stims) and stims[stim_offset].timestamp < chunk_start_ts:
+            while stim_offset < len(pending_stims) and pending_stims[stim_offset].timestamp < chunk_start_ts:
                 stim_offset += 1
 
-            while stim_offset < len(stims):
-                stim = stims[stim_offset]
+            while stim_offset < len(pending_stims):
+                stim = pending_stims[stim_offset]
                 if stim.timestamp >= chunk_end_ts:
                     break
                 flags[stim.channel] |= FLAG_HAS_STIM
@@ -1058,6 +1137,17 @@ class SubprocessWebSocketServer:
 
             chunk_frames_offset += analysis_size_frames
             chunk_start_ts       = chunk_end_ts
+
+        consumed_frame_count = chunk_count * analysis_size_frames
+        consumed_end_ts      = pending_frames_ts + consumed_frame_count
+        self._overview_pending_frames    = pending_frames[consumed_frame_count:]
+        self._overview_pending_frames_ts = consumed_end_ts
+        self._overview_pending_spikes    = [
+            spike for spike in pending_spikes if spike.timestamp >= consumed_end_ts
+        ]
+        self._overview_pending_stims = [
+            stim for stim in pending_stims if stim.timestamp >= consumed_end_ts
+        ]
 
         # Send to clients
         binary_data  = payload.tobytes()
@@ -1072,6 +1162,41 @@ class SubprocessWebSocketServer:
 
         for client in disconnected:
             self._overview_clients.discard(client)
+        if not self._overview_clients:
+            self._reset_overview_pending()
+
+    def _append_overview_pending(
+        self,
+        frames_ts: int,
+        frames   : np.ndarray,
+        spikes   : list[Spike],
+        stims    : list[Stim],
+    ) -> None:
+        """Append a contiguous overview read and retain incomplete chunks."""
+        pending_frames    = self._overview_pending_frames
+        pending_frames_ts = self._overview_pending_frames_ts
+
+        if pending_frames is None or pending_frames_ts is None:
+            self._overview_pending_frames    = frames
+            self._overview_pending_frames_ts = frames_ts
+        else:
+            expected_frames_ts = pending_frames_ts + len(pending_frames)
+            if frames_ts != expected_frames_ts:
+                self._reset_overview_pending()
+                self._overview_pending_frames    = frames
+                self._overview_pending_frames_ts = frames_ts
+            else:
+                self._overview_pending_frames = np.concatenate((pending_frames, frames), axis=0)
+
+        self._overview_pending_spikes.extend(spikes)
+        self._overview_pending_stims.extend(stims)
+
+    def _reset_overview_pending(self) -> None:
+        """Discard overview data that cannot be joined across a seek or reset."""
+        self._overview_pending_frames    = None
+        self._overview_pending_frames_ts = None
+        self._overview_pending_spikes    = []
+        self._overview_pending_stims     = []
 
     @staticmethod
     async def send_spikes(client: ClientSession, spikes: list[Spike]) -> bool:
@@ -1148,15 +1273,17 @@ class SubprocessLiveReader:
         self,
         reader          : BufferReader,
         on_new_frames   : Callable[[int, np.ndarray, list[Spike], list[Stim], list[DataStreamEventRecord]], Awaitable[None] | None],
-        on_seek_detected: Callable[[bool], None] | None = None,
-        on_new_second   : Callable[[], None] | None = None,
-        on_timing_changed: Callable[[int, bool], None] | None = None,
+        on_seek_detected: Callable[[bool], Awaitable[None] | None] | None = None,
+        on_new_second   : Callable[[], Awaitable[None] | None] | None = None,
+        on_timing_changed: Callable[[int, bool], Awaitable[None] | None] | None = None,
+        on_initial_stats: Callable[[], Awaitable[None] | None] | None = None,
     ):
         self._reader                   = reader
         self._on_new_frames            = on_new_frames
         self._on_seek_detected         = on_seek_detected
         self._on_new_second            = on_new_second
         self._on_timing_changed        = on_timing_changed
+        self._on_initial_stats         = on_initial_stats
         self._frames_per_second        = reader.get_frames_per_second()
         self._channel_count            = reader.get_channel_count()
         self._read_size_frames         = int(self._frames_per_second * self.BURST_MS / 1000)
@@ -1164,8 +1291,11 @@ class SubprocessLiveReader:
         self._next_read_ts: int | None = None
         self._stim_read_ts: int | None = None   # Stim cursor aligned to broadcast windows
         self._frames_since_status      = 0  # Track frames since last second boundary
+        self._fractional_read_frames   = 0.0
+        self._playback_seek_sequence   = 0
 
-        # Running stats
+        # Statistics cover the most recent recording second, independent of playback speed.
+        self._stats_frames: deque[np.ndarray] = deque()
         self._channel_sum      = np.zeros(self._channel_count, dtype=np.float64)
         self._channel_sum_sq   = np.zeros(self._channel_count, dtype=np.float64)
         self._sample_count     = 0
@@ -1187,26 +1317,20 @@ class SubprocessLiveReader:
         self._last_announced_fps                    = self._frames_per_second
         self._last_timing_update_ns                 = 0
 
-        # First sample as fallback reference (used when no data accumulated yet)
-        self._first_sample: np.ndarray | None = None
-
     @property
     def effective_frames_per_second(self) -> int:
         return max(1, int(round(self._frames_per_second * self._visual_speed)))
 
     def reset_stats(self) -> None:
-        """Reset running channel statistics."""
+        """Discard channel statistics from the previous position."""
+        self._stats_frames.clear()
         self._channel_sum         = np.zeros(self._channel_count, dtype=np.float64)
         self._channel_sum_sq      = np.zeros(self._channel_count, dtype=np.float64)
         self._sample_count        = 0
         self._frames_since_status = 0     # Reset status tracking on seek
-        self._first_sample        = None  # Clear first sample reference on seek
 
     def get_channel_stats(self) -> tuple[list[float], list[float]]:
         if self._sample_count == 0:
-            # No accumulated data yet - use first sample as reference point if available
-            if self._first_sample is not None:
-                return self._first_sample.tolist(), [1.0] * self._channel_count
             # No data at all yet - return neutral values
             return [0.0] * self._channel_count, [1.0] * self._channel_count
 
@@ -1214,6 +1338,29 @@ class SubprocessLiveReader:
         variance = (self._channel_sum_sq / self._sample_count) - (mean ** 2)
         stddev   = np.sqrt(np.maximum(variance, 0))
         return mean.tolist(), stddev.tolist()
+
+    def _update_channel_stats(self, frames: np.ndarray) -> None:
+        """Expire old ADC samples so transients and baseline drift cannot skew statistics forever."""
+        if len(frames) == 0:
+            return
+        # Own the retained samples; subsequent rendering or producer writes must not alter the window.
+        chunk = frames[-self._frames_per_second:].copy()
+        self._stats_frames.append(chunk)
+        self._channel_sum    += chunk.sum(axis=0, dtype=np.float64)
+        self._channel_sum_sq += np.square(chunk, dtype=np.float64).sum(axis=0)
+        self._sample_count   += len(chunk)
+
+        excess = self._sample_count - self._frames_per_second
+        while excess > 0:
+            oldest = self._stats_frames.popleft()
+            count  = min(excess, len(oldest))
+            expired = oldest[:count]
+            self._channel_sum    -= expired.sum(axis=0, dtype=np.float64)
+            self._channel_sum_sq -= np.square(expired, dtype=np.float64).sum(axis=0)
+            self._sample_count   -= count
+            excess               -= count
+            if count < len(oldest):
+                self._stats_frames.appendleft(oldest[count:])
 
     async def run(self) -> None:
         """Main read loop - throttled to fixed interval."""
@@ -1223,7 +1370,7 @@ class SubprocessLiveReader:
         # Start reading from slightly behind current position
         now                = self._reader.timestamp()
         safety_margin      = 500  # frames
-        self._next_read_ts = now - safety_margin
+        self._next_read_ts = self._reader.start_timestamp() if getattr(self._reader, "playback_end_timestamp", 0) else now - safety_margin
         self._stim_read_ts = self._next_read_ts
 
         _logger.info("SubprocessLiveReader started, initial ts: %d", self._next_read_ts)
@@ -1258,8 +1405,7 @@ class SubprocessLiveReader:
             # Drift compensation: advance scheduled time and calculate sleep to stay on schedule
             loop_scheduled_time += interval
             now                  = time.monotonic()
-            drift                = now - loop_scheduled_time
-            sleep_time           = max(0.01, interval - drift)
+            sleep_time           = max(0.01, loop_scheduled_time - now)
             await asyncio.sleep(sleep_time)
 
     def _check_heartbeat_stale(self) -> bool:
@@ -1336,7 +1482,7 @@ class SubprocessLiveReader:
         self._last_speed_sample_time_ns = sample_time_ns
         return accelerated_active and base_speed == 1.0
 
-    def _maybe_announce_timing(self, is_paused: bool) -> None:
+    async def _maybe_announce_timing(self, is_paused: bool, *, force: bool = False) -> None:
         if self._on_timing_changed is None:
             return
 
@@ -1344,12 +1490,59 @@ class SubprocessLiveReader:
         ratio_delta = abs(fps - self._last_announced_fps) / max(self._last_announced_fps, 1)
         now_ns      = time.perf_counter_ns()
         if (
-            ratio_delta >= self.TIMING_CHANGE_RATIO
-            and now_ns - self._last_timing_update_ns >= self.TIMING_UPDATE_INTERVAL_NS
+            force or (ratio_delta >= self.TIMING_CHANGE_RATIO
+                      and now_ns - self._last_timing_update_ns >= self.TIMING_UPDATE_INTERVAL_NS)
         ):
             self._last_announced_fps    = fps
             self._last_timing_update_ns = now_ns
-            self._on_timing_changed(fps, is_paused)
+            result = self._on_timing_changed(fps, is_paused)
+            if inspect.isawaitable(result):
+                await result
+
+    async def _notify_seek(self, reset_visualiser: bool) -> None:
+        if self._on_seek_detected:
+            result = self._on_seek_detected(reset_visualiser)
+            if inspect.isawaitable(result):
+                await result
+
+    async def _do_playback_broadcast(self, speed: float, is_paused: bool) -> None:
+        """Drain finite playback without the live reader's boundary/seek heuristics."""
+        buffer_start  = self._reader.start_timestamp()
+        seek_sequence = self._reader.playback_applied_seek_sequence
+        self._visual_speed = speed
+        if seek_sequence != self._playback_seek_sequence:
+            self._playback_seek_sequence = seek_sequence
+            self._next_read_ts = buffer_start
+            self._stim_read_ts = buffer_start
+            self._fractional_read_frames = 0.0
+            self.reset_stats()
+            await self._notify_seek(True)
+        if self._next_read_ts is None:
+            self._next_read_ts = buffer_start
+            self._stim_read_ts = buffer_start
+        if self._next_read_ts < buffer_start:
+            self._next_read_ts = buffer_start
+            self._stim_read_ts = buffer_start
+            await self._notify_seek(False)
+
+        pause_changed     = is_paused != self._last_paused
+        self._last_paused = is_paused
+        await self._maybe_announce_timing(is_paused, force=pause_changed)
+        ready     = min(self._reader.timestamp(), self._reader.stim_write_timestamp)
+        available = ready - self._next_read_ts
+        if available <= 0:
+            return
+        requested_size, fraction = self._scaled_read_size()
+        at_end = ready >= self._reader.playback_end_timestamp
+        if available < requested_size and not is_paused and not at_end:
+            return
+        read_size                     = min(requested_size, available)
+        this_read_ts                  = self._next_read_ts
+        frames                        = self._reader.read(read_size, this_read_ts)
+        self._next_read_ts           += read_size
+        self._fractional_read_frames  = fraction if read_size == requested_size else 0.0
+        event_end                     = self._next_read_ts + (1 if self._next_read_ts == self._reader.playback_end_timestamp else 0)
+        await self._publish_window(this_read_ts, frames, None, event_end=event_end)
 
     async def _do_broadcast(self) -> None:
         """Read latest data and broadcast to clients."""
@@ -1357,6 +1550,9 @@ class SubprocessLiveReader:
         # playback speed changes are rendered smoothly rather than as seeks.
         speed     = max(0.01, self._reader.get_playback_speed())
         is_paused = self._reader.get_is_paused()
+        if getattr(self._reader, "playback_end_timestamp", 0):
+            await self._do_playback_broadcast(speed, is_paused)
+            return
 
         # Detect speed changes; timing updates are announced below without
         # clearing queued frontend data.
@@ -1366,8 +1562,7 @@ class SubprocessLiveReader:
         # Detect pause state changes and trigger a reset so the frontend freezes/resumes
         if is_paused != self._last_paused:
             self._last_paused = is_paused
-            if self._on_seek_detected:
-                self._on_seek_detected(False)
+            await self._notify_seek(False)
 
         # When paused, keep _next_read_ts tracking the current position so we
         # don't accumulate lag and can resume seamlessly, then return early
@@ -1375,6 +1570,7 @@ class SubprocessLiveReader:
             now = self._reader.timestamp()
             self._next_read_ts = now - self.CAPTURED_SPIKE_SAMPLES_BEFORE - 100
             self._stim_read_ts = self._next_read_ts
+            self._fractional_read_frames = 0.0
             return
 
         frame_write_ts = self._reader.timestamp()
@@ -1390,8 +1586,8 @@ class SubprocessLiveReader:
             return
 
         accelerated_visual_active = self._update_visual_speed(now, speed, is_paused)
-        self._maybe_announce_timing(is_paused)
-        scaled_read_size = max(1, int(self._read_size_frames * self._visual_speed))
+        await self._maybe_announce_timing(is_paused)
+        scaled_read_size, next_fractional_read_frames = self._scaled_read_size()
         extended_read_size = (
             self.CAPTURED_SPIKE_SAMPLES_BEFORE +
             scaled_read_size +
@@ -1429,8 +1625,9 @@ class SubprocessLiveReader:
         # Reset stats and notify on seek
         if seek_detected:
             self.reset_stats()
-            if self._on_seek_detected:
-                self._on_seek_detected(reset_visualiser)
+            self._fractional_read_frames = 0.0
+            scaled_read_size, next_fractional_read_frames = self._scaled_read_size()
+            await self._notify_seek(reset_visualiser)
             # Reset stim cursor on seek so we don't miss stims at the new position
             self._stim_read_ts = self._next_read_ts
 
@@ -1451,33 +1648,49 @@ class SubprocessLiveReader:
 
         this_read_ts        = self._next_read_ts
         self._next_read_ts += scaled_read_size    # Advance for next read
+        self._fractional_read_frames = next_fractional_read_frames
 
         start  = self.CAPTURED_SPIKE_SAMPLES_BEFORE
         end    = start + scaled_read_size
         frames = extended_frames[start:end]
 
-        # Update stats
-        self._channel_sum    += frames.sum(axis=0)
-        self._channel_sum_sq += (frames.astype(np.float64) ** 2).sum(axis=0)
-        self._sample_count   += len(frames)
+        await self._publish_window(this_read_ts, frames, extended_frames)
 
-        # Capture first sample as reference point (mean of first frame) if not already captured
-        if self._first_sample is None and len(frames) > 0:
-            self._first_sample = np.mean(frames, axis=0).astype(np.float64)
-            # Force a reset message to update clients with initial stats
-            if self._on_seek_detected is not None:
-                self._on_seek_detected(False)
+    async def _publish_window(self, this_read_ts: int, frames: np.ndarray, extended_frames: np.ndarray | None,
+                              *, event_end: int | None = None) -> None:
+        """Publish one aligned window; captured spike snippets are already in µV."""
+        scaled_read_size = len(frames)
+
+        initial_stats = self._sample_count == 0 and len(frames) > 0
+        self._update_channel_stats(frames)
 
         # Track frames for status message emission
         self._frames_since_status += len(frames)
-        if self._frames_since_status >= self._frames_per_second and self._on_new_second:
+        status_due = self._frames_since_status >= self._frames_per_second
+        if status_due:
             self._frames_since_status %= self._frames_per_second
-            self._on_new_second()
+        if initial_stats:
+            if getattr(self._reader, "playback_end_timestamp", 0):
+                # The initial connection has no measured mean yet. Seed every activity channel,
+                # including noisy ones that intentionally reject subsequent adaptive updates.
+                if self._on_initial_stats:
+                    result = self._on_initial_stats()
+                    if inspect.isawaitable(result):
+                        await result
+                    status_due = False
+                else:
+                    status_due = True
+            else:
+                await self._notify_seek(False)
+        if status_due and self._on_new_second:
+            result = self._on_new_second()
+            if inspect.isawaitable(result):
+                await result
 
         # Get spikes and stims from the same frame window. The publishability
         # check above guarantees the stim ring has caught up to ``to_ts``.
         spikes = self._reader.read_spikes(scaled_read_size, this_read_ts)
-        to_ts  = this_read_ts + scaled_read_size
+        to_ts  = event_end if event_end is not None else this_read_ts + scaled_read_size
         assert self._stim_read_ts is not None
         if self._stim_read_ts < this_read_ts:
             self._stim_read_ts = this_read_ts
@@ -1492,19 +1705,14 @@ class SubprocessLiveReader:
 
         self._spikes_broadcast += len(spikes)  # Debug counter
 
-        # Add spike samples
-        transposed = extended_frames.T.copy()
-        for spike in spikes:
-            if spike.samples is not None and len(spike.samples) > 0:
-                spike.samples = (spike.samples.astype(np.float32) - spike.channel_mean_sample) * 0.195
-            else:
-                samples_start = spike.timestamp - this_read_ts
-                samples_end   = samples_start + self.CAPTURED_SPIKE_SAMPLES
-                if 0 <= samples_start < transposed.shape[1] - self.CAPTURED_SPIKE_SAMPLES:
-                    samples       = transposed[spike.channel, samples_start:samples_end]
-                    spike.samples = (samples.astype(np.float32) - spike.channel_mean_sample) * 0.195
-
         await self._broadcast_sync(this_read_ts, frames, spikes, stims, datastream_events)
+
+    def _scaled_read_size(self) -> tuple[int, float]:
+        """Return the next read size and preserve fractional frame progress."""
+        frames_due        = self._read_size_frames * self._visual_speed + self._fractional_read_frames
+        scaled_read_size  = max(1, int(frames_due))
+        fractional_frames = frames_due - scaled_read_size
+        return scaled_read_size, fractional_frames
 
     async def _broadcast_sync(
             self,
@@ -1535,13 +1743,14 @@ class WebSocketProcessManager:
 
     def __init__(
         self,
-        buffer_name      : str,
-        frames_per_second: int,
-        channel_count    : int,
-        port             : int | None = None,
-        host             : str | None = None,
-        serve_vis        : bool       = True,
-        app_html         : str | None = None,
+        buffer_name       : str,
+        frames_per_second : int,
+        channel_count     : int,
+        port              : int | None = None,
+        host              : str | None = None,
+        serve_vis         : bool       = True,
+        app_html          : str | None = None,
+        uV_per_sample_unit: float      = DEFAULT_UV_PER_SAMPLE_UNIT,
     ):
         # Find an available port if none specified
         if host is None:
@@ -1549,13 +1758,14 @@ class WebSocketProcessManager:
         resolved_port = find_available_port(host, start_port=BASE_WS_PORT if port is None else port)
 
         self._config = SubprocessConfig(
-            buffer_name       = buffer_name,
-            frames_per_second = frames_per_second,
-            channel_count     = channel_count,
-            port              = resolved_port,
-            host              = host,
-            serve_vis         = serve_vis,
-            app_html          = app_html,
+            buffer_name        = buffer_name,
+            frames_per_second  = frames_per_second,
+            channel_count      = channel_count,
+            uV_per_sample_unit = uV_per_sample_unit,
+            port               = resolved_port,
+            host               = host,
+            serve_vis          = serve_vis,
+            app_html           = app_html,
         )
         self._process : IpcProcess | None = None
         self._web_port: int        | None = None

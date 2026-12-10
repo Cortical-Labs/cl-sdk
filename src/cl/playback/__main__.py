@@ -31,6 +31,7 @@ from .._sim.visualisation._websocket_subprocess import WebSocketProcessManager
 
 from .._sim.playback._cli_controller import PlaybackController
 from .._sim.playback._playback_producer import PlaybackProducer
+from .._sim._recording_reader import RecordingFileMetadata
 
 EPILOG = """
 Controls:
@@ -88,9 +89,10 @@ def _setup_visualiser_html(
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{app_id} Playback</title>
-    <link rel="stylesheet" href="/visualiser/visualiser-base.css">
+    <link rel="stylesheet" href="/visualiser/css/common.css">
+    <link rel="stylesheet" href="/visualiser/css/applications/visualiser-base.css">
     {css_block}
-    <script src="/visualiser/msgpack-lite-numpy.js"></script>
+    <script src="/visualiser/js/msgpack-lite-numpy.js"></script>
 </head>
 
 <body>
@@ -106,7 +108,7 @@ def _setup_visualiser_html(
     const uniqueId = "visualiser";
     const sshIp    = {json.dumps(ssh_ip)};
 </script>
-<script src="/visualiser/engine.mjs"></script>
+<script src="/visualiser/js/engine.mjs"></script>
 
 </html>
 """
@@ -253,28 +255,20 @@ def _load_recording_metadata(recording_file: Path) -> RecordingMetadata:
     """Load metadata from a recording file."""
     _logger.info("Opening recording: %s", recording_file)
 
-    recording = RecordingView(str(recording_file))
-    attrs     = recording.attributes
-
-    # Extract data stream attributes
-    data_stream_attributes: dict[str, dict] = {}
-    if recording.data_streams is not None:
-        for ds_name in recording.data_streams:
-            ds = recording.data_streams[ds_name]
-            # Convert AttributesView to dict
-            data_stream_attributes[ds_name] = dict(ds.attributes.application)
-
-    metadata = RecordingMetadata(
-        channel_count          = attrs.get("channel_count", 64),
-        frames_per_second      = attrs.get("frames_per_second", 25000),
-        duration_frames        = attrs.get("duration_frames", 0),
-        start_timestamp        = attrs.get("start_timestamp", 0),
-        data_stream_attributes = data_stream_attributes,
-        app_info               = attrs.get("app_info", None),
-    )
-
-    recording.close()
-    return metadata
+    with RecordingView(str(recording_file)) as recording:
+        file_metadata = RecordingFileMetadata.from_recording(recording)
+        data_stream_attributes = {}
+        if recording.data_streams is not None:
+            for name in recording.data_streams:
+                data_stream_attributes[name] = dict(recording.data_streams[name].attributes.application)
+        return RecordingMetadata(
+            channel_count          = file_metadata.channel_count,
+            frames_per_second      = file_metadata.frames_per_second,
+            duration_frames        = file_metadata.duration_frames,
+            start_timestamp        = file_metadata.start_timestamp,
+            data_stream_attributes = data_stream_attributes,
+            app_info               = recording.attributes.get("app_info", None),
+        )
 
 def _run_playback(
     recording_file: Path,

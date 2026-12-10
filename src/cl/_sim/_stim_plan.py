@@ -74,7 +74,10 @@ class StimPlan:
 
         Constraints:
             - The minimum `lead_time_us` is `80`.
-            - `lead_time_us` must be evenly divisible by `40`.
+            - `lead_time_us` must be evenly divisible by `20`.
+
+        Grounded channels `0`, `7`, `56` and `63`, and the reference channel `4`, cannot be
+        stimulated and will be ignored if included in a `ChannelSet`.
 
         For example:
 
@@ -143,7 +146,10 @@ class StimPlan:
 
         Constraints:
             - The minimum `lead_time_us` is `80`.
-            - `lead_time_us` must be evenly divisible by `40`.
+            - `lead_time_us` must be evenly divisible by `20`.
+
+        Grounded channels `0`, `7`, `56` and `63`, and the reference channel `4`, cannot be
+        stimulated and will be ignored if included in a `ChannelSet`.
 
         Args:
             channel_set:  A `ChannelSet` object with one or more channels, or a single channel to stimulate.

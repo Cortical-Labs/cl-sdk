@@ -139,7 +139,7 @@ class _AnalysisDataCache:
     def get_spike_count_per_time_bin(
         self,
         bin_size:                     int,
-        excluded_channels:            list[int]  = [],
+        excluded_channels:            list[int] | None = None,
         limit_to_max_spike_timestamp: bool       = False
         ) -> dok_array[tuple[int, int], int]:
         """
@@ -150,12 +150,16 @@ class _AnalysisDataCache:
             bin_size:                     Size of each time bin in frames.
             excluded_channels:            Channels to exclude from this data.
             limit_to_max_spike_timestamp: If true, do not use the full recording duration, instead
-                                          terminate at the max spike timestamp.
+                                          terminate immediately after the max spike timestamp.
 
         Returns:
             dok_array[int]: sparse (dictionary of keys) array with shape (channel_count, bin_count).
         """
         from scipy.sparse import dok_array
+        if bin_size < 1:
+            raise ValueError("bin_size must be an integer greater than zero")
+
+        excluded_channels = [] if excluded_channels is None else list(excluded_channels)
         if (
             hasattr(self, "_spike_count_bin_size") and
             hasattr(self, "_spike_count_per_time_bin") and
@@ -168,14 +172,24 @@ class _AnalysisDataCache:
             ):
             return self._spike_count_per_time_bin
 
-        assert self._recording.spikes is not None, "Recording does not contain spikes."
+        if self._recording.spikes is None:
+            raise ValueError("Recording does not contain spikes.")
 
         channel_count      = self._recording.attributes["channel_count"]
         minimum_timestamp  = self._minimum_timestamp
         maximum_timestamp  = self._maximum_timestamp
         if limit_to_max_spike_timestamp:
-            max_spike_timestamp = self._recording.spikes[-1]["timestamp"]
-            maximum_timestamp   = min(maximum_timestamp, max_spike_timestamp)
+            if len(self._recording.spikes) == 0:
+                maximum_timestamp = minimum_timestamp
+            else:
+                max_spike_timestamp = max(
+                    int(spike["timestamp"])
+                    for spike in self._recording.spikes
+                    )
+                maximum_timestamp = max(
+                    minimum_timestamp,
+                    min(maximum_timestamp, max_spike_timestamp + 1),
+                    )
         duration_frames    = maximum_timestamp - minimum_timestamp
         bin_count          = math.ceil(duration_frames / bin_size)
         spike_count_array  = dok_array((channel_count, bin_count), dtype=int)
@@ -217,7 +231,8 @@ class _AnalysisDataCache:
         duration_frames   = maximum_timestamp - minimum_timestamp
         spike_train_array = dok_array((channel_count, duration_frames), dtype=bool)
 
-        assert self._recording.spikes is not None, "Recording does not contain spikes."
+        if self._recording.spikes is None:
+            raise ValueError("Recording does not contain spikes.")
 
         for spike in self._recording.spikes:
             channel   = spike["channel"]

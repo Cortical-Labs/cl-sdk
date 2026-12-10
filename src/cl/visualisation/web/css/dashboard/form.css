@@ -1,12 +1,14 @@
 :root {
-    --font-small: 13px;
-    --font-medium: 15px;
-    --font-large: 17px;
-    --button-height: 34px;
-    --link-color: #51688c;
-    --link-hover-color: #4168b1;
-    --link-visited-color: #51688c;
     --green-color: #0a5;
+    --on-color: rgb(44, 189, 88);
+    --off-color: rgb(0, 0, 0);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --on-color: rgb(83, 225, 154);
+        --off-color: rgb(255, 205, 88);
+    }
 }
 
 form {
@@ -42,31 +44,42 @@ form {
 }
 
 form input[type="text"],
-form input[type="number"] {
+form input[type="number"],
+form input[type="date"],
+form input[type="time"],
+form select {
     width: 100%;
     padding: 10px;
     padding-left: 15px;
-    border: 1px solid #E3E5E2;
+    border: 1px solid var(--text-color-muted);
     border-radius: 8px;
     font-size: var(--font-medium);
-    font-weight: 500;
+    font-weight: var(--cl-font-weight);
     background-color: #FFF;
     color: #000;
 }
 
 form input[type="text"].transparent,
-form input[type="number"].transparent {
+form input[type="number"].transparent,
+form input[type="date"].transparent,
+form input[type="time"].transparent,
+form select.transparent {
     background-color: rgba(0, 0, 0, 0.06);
     border-color: rgba(0, 0, 0, 0.1);
 }
 
 form input[type="text"]::placeholder,
-form input[type="number"]::placeholder {
+form input[type="number"]::placeholder,
+form input[type="date"]::placeholder,
+form input[type="time"]::placeholder {
     color: #9B9D98;
 }
 
 form input[type="text"]:focus,
-form input[type="number"]:focus {
+form input[type="number"]:focus,
+form input[type="date"]:focus,
+form input[type="time"]:focus,
+form select:focus {
     outline: none;
     border-color: #000;
 }
@@ -77,7 +90,10 @@ form input.invalid:focus {
 }
 
 form input[type="text"]:disabled,
-form input[type="number"]:disabled {
+form input[type="number"]:disabled,
+form input[type="date"]:disabled,
+form input[type="time"]:disabled,
+form select:disabled {
     opacity: 0.5;
     pointer-events: none;
     cursor: not-allowed;
@@ -134,6 +150,7 @@ form .bottom-right {
     border-radius: var(--h);
     border: 2px solid var(--col);
     background-color: var(--col);
+    position: relative;
 }
 
 .toggle:active>.bg,
@@ -206,6 +223,43 @@ form .bottom-right {
 
 .toggle:has(input:disabled)>.bg>.fg {
     background-color: #CCC;
+}
+
+.toggle>.bg>.spinner {
+    position: absolute;
+    top: 50%;
+    left: calc(25% - 8px);
+    width: 16px;
+    height: 16px;
+    transform: translateY(-50%);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+}
+
+.toggle>input:checked~.bg>.spinner {
+    left: calc(75% - 8px);
+}
+
+.toggle>.bg>.spinner circle {
+    stroke: #000;
+    opacity: 0.9;
+}
+
+.toggle.loading>.bg>.spinner {
+    opacity: 1;
+    visibility: visible;
+    transition: opacity 0.2s ease, left 0.2s ease;
+    animation: spinner-spin 1s linear infinite;
+}
+
+@keyframes spinner-spin {
+    from {
+        transform: translateY(-50%) rotate(0deg);
+    }
+    to {
+        transform: translateY(-50%) rotate(360deg);
+    }
 }
 
 .button {
@@ -337,7 +391,7 @@ button.icon-only:hover {
 button.editable {
     width: 100%;
     font-size: var(--font-small);
-    font-weight: 700;
+    font-weight: var(--cl-font-weight-semi-bold);
     justify-content: space-between;
     height: var(--button-height);
     padding: 0 15px;
@@ -352,6 +406,34 @@ button.editable:hover:enabled {
     background-color: rgba(0, 0, 0, 0.1);
 }
 
+button.editable > svg:last-child {
+    opacity: 0.4;
+}
+
+button.editable:hover:enabled > svg:last-child {
+    opacity: 1;
+}
+
+button.editable[data-disabled="true"] .value,
+button.editable[data-disabled="true"] > svg {
+    opacity: 0.5;
+}
+
+button.editable[data-disabled="true"] {
+    cursor: not-allowed;
+}
+
+button.editable[data-disabled="true"] .off {
+    cursor: pointer;
+}
+
+button.editable[disabled],
+button.editable.toggling {
+    cursor: wait;
+    pointer-events: none;
+    opacity: 0.7;
+}
+
 button.editable.success,
 button.editable.success:hover:enabled {
     animation-name: success;
@@ -360,10 +442,6 @@ button.editable.success:hover:enabled {
 
 form button {
     color: var(--text-color);
-}
-
-.hidden {
-    display: none !important;
 }
 
 @keyframes success {
@@ -383,32 +461,40 @@ button:disabled {
 
 @media (prefers-color-scheme: dark) {
     :root {
-        --link-color: #7fa8d4;
-        --link-hover-color: #9bc2ed;
-        --link-visited-color: #7fa8d4;
         --green-color: #4CAF50;
     }
 
     form input[type="text"],
-    form input[type="number"] {
+    form input[type="number"],
+    form input[type="date"],
+    form input[type="time"],
+    form select {
         background-color: #2a2a2a;
         border-color: #3a3a3a;
         color: #e0e0e0;
     }
 
     form input[type="text"].transparent,
-    form input[type="number"].transparent {
+    form input[type="number"].transparent,
+    form input[type="date"].transparent,
+    form input[type="time"].transparent,
+    form select.transparent {
         background-color: rgba(255, 255, 255, 0.06);
         border-color: rgba(255, 255, 255, 0.1);
     }
 
     form input[type="text"]::placeholder,
-    form input[type="number"]::placeholder {
+    form input[type="number"]::placeholder,
+    form input[type="date"]::placeholder,
+    form input[type="time"]::placeholder {
         color: #666;
     }
 
     form input[type="text"]:focus,
-    form input[type="number"]:focus {
+    form input[type="number"]:focus,
+    form input[type="date"]:focus,
+    form input[type="time"]:focus,
+    form select:focus {
         border-color: #e0e0e0;
     }
 
@@ -429,8 +515,22 @@ button:disabled {
         background-color: #2a2a2a;
     }
 
+    .toggle:has(input:disabled)>input:checked~.bg {
+        --col: var(--green-color);
+        background-color: var(--green-color);
+        border-color: var(--col);
+    }
+
+    .toggle:has(input:disabled):hover>.bg {
+        --col: #3a3a3a;
+        background-color: var(--col);
+        border-color: var(--col);
+    }
+
     .toggle:has(input:disabled):hover>input:checked~.bg {
         --col: var(--green-color);
+        background-color: var(--col);
+        border-color: var(--col);
     }
 
     .toggle>input:disabled~.text::after {
@@ -494,5 +594,221 @@ button:disabled {
 
     button.editable:hover:enabled {
         background-color: rgba(255, 255, 255, 0.15);
+    }
+
+    button.editable[data-disabled="true"] .value,
+    button.editable[data-disabled="true"] > svg {
+        opacity: 0.5;
+    }
+
+    button.editable[data-disabled="true"] {
+        cursor: not-allowed;
+    }
+
+    button.editable[data-disabled="true"] .off {
+        cursor: pointer;
+    }
+
+    button.editable[disabled],
+    button.editable.toggling {
+        cursor: wait;
+        pointer-events: none;
+        opacity: 0.7;
+    }
+}
+
+.on-off-toggle {
+    margin-left: -5px;
+    height: 20px;
+    transform: scale(1.2);
+}
+
+.on-off-toggle>.on {
+    color: var(--on-color);
+}
+
+.on-off-toggle>.on:hover {
+    filter: drop-shadow(0 0 5px var(--on-color));
+    /* Make sure the drop-shadow doesn't get clipped by the div bounds */
+    /* by adding a transparent border equal to the drop-shadow blur radius */
+    border: 5px solid transparent;
+    margin: -5px;
+}
+
+.on-off-toggle>.off {
+    color: var(--off-color);
+}
+
+.on-off-toggle>.off:hover {
+    filter: drop-shadow(0 0 5px var(--off-color));
+    border: 5px solid transparent;
+    margin: -5px;
+}
+
+/* Edit Field Button (pencil icon, right-aligned, spans both rows of key-value) */
+
+.key-value:has(.edit-field-btn) {
+    position: relative;
+    padding-right: 28px;
+}
+
+.edit-field-btn {
+    background: none;
+    border: none;
+    cursor: pointer;
+    color: var(--text-color, #000);
+    opacity: 0.5;
+    padding: 0;
+    position: absolute;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    width: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 1;
+}
+
+.edit-field-btn svg {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+}
+
+.edit-field-btn:hover {
+    opacity: 1;
+    color: var(--text-color, #000);
+}
+
+/* Edit Modal Overlay */
+
+.edit-modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: var(--modal-overlay, rgba(0, 0, 0, 0.2));
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 1000;
+}
+
+.edit-modal-overlay.hidden {
+    display: none !important;
+}
+
+.edit-modal {
+    background: var(--bg-modal, #FFF);
+    border-radius: 12px;
+    padding: 30px;
+    width: 340px;
+    max-width: 90vw;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.15);
+}
+
+.edit-modal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 24px;
+}
+
+.edit-modal-header h3 {
+    margin: 0;
+    font-size: var(--font-large);
+    font-weight: var(--cl-font-weight-bold);
+    color: var(--text-color);
+}
+
+.edit-modal-close {
+    background: none;
+    border: none;
+    cursor: pointer;
+    color: var(--text-color-muted, #9B9D98);
+    padding: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 4px;
+}
+
+.edit-modal-close:hover {
+    color: var(--text-color, #000);
+    background-color: rgba(0, 0, 0, 0.06);
+}
+
+.edit-modal-body {
+    display: flex;
+    flex-direction: column;
+}
+
+.edit-modal-body .toggle {
+    margin-bottom: 4px;
+}
+
+.edit-modal-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.edit-modal-form input[type="number"] {
+    width: 100%;
+}
+
+.edit-modal-actions {
+    display: flex;
+    gap: 10px;
+    justify-content: flex-end;
+}
+
+@media (max-width: 760px) {
+    .edit-modal-form {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto auto;
+        grid-template-areas:
+            "input save cancel"
+            "error error error";
+        align-items: stretch;
+        gap: 10px;
+    }
+
+    .edit-modal-form input[type="number"] {
+        grid-area: input;
+        min-width: 0;
+    }
+
+    .edit-modal-form .form-error {
+        grid-area: error;
+        margin-top: 0;
+    }
+
+    .edit-modal-actions {
+        display: contents;
+    }
+
+    .edit-modal-actions button {
+        width: auto !important;
+        min-width: 76px;
+        padding-right: 12px;
+        padding-left: 12px;
+        white-space: nowrap;
+    }
+
+    .edit-modal-actions button[type="submit"] {
+        grid-area: save;
+    }
+
+    .edit-modal-actions .edit-modal-cancel {
+        grid-area: cancel;
+    }
+}
+
+@media (prefers-color-scheme: dark) {
+    .edit-modal-close:hover {
+        color: var(--text-color, #e0e0e0);
+        background-color: rgba(255, 255, 255, 0.1);
     }
 }

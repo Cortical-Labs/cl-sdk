@@ -4,9 +4,12 @@ from ...util import RecordingView
 from .. import AnalysisResultsFunctionalConnectivity
 
 def _analyse_functional_connectivity(
-    recording:             RecordingView,
-    bin_size_sec:          float,
-    correlation_threshold: float,
+    recording:                 RecordingView,
+    bin_size_sec:              float,
+    correlation_threshold:     float,
+    *,
+    mode:                      RecordingView.FunctionalConnectivityMode = RecordingView.FunctionalConnectivityMode.SIGNED_ADJACENCY_MATRIX,
+    random_seed:               int  = 42,
     ) -> AnalysisResultsFunctionalConnectivity:
     """
     See RecordingView.analyse_functional_connectivity()
@@ -14,14 +17,20 @@ def _analyse_functional_connectivity(
     import networkx as nx
     from community import community_louvain
 
+    mode = RecordingView.FunctionalConnectivityMode(mode) # raise ValueError if mode is not supported
+
     from .._metrics._mea_layout import _valid_common_layout
     if not _valid_common_layout(recording):
         raise ValueError("Recording does not conform to common MEA layout.")
 
     assert 0.0 <= correlation_threshold <= 1.0, "Correlation threshold must be in [0, 1]."
+    if bin_size_sec <= 0:
+        raise ValueError("bin_size_sec must be greater than zero")
 
     sampling_frequency       = recording._analysis_cache.metadata.sampling_frequency
     bin_size_frames          = int(bin_size_sec * sampling_frequency)
+    if bin_size_frames < 1:
+        raise ValueError("bin_size_sec must be at least one sample frame")
     spike_count_array        = recording._analysis_cache.get_spike_count_per_time_bin(bin_size_frames).todense()
     channel_count, bin_count = spike_count_array.shape
     adjacency_matrix         = np.zeros((channel_count, channel_count), dtype=float)
@@ -31,6 +40,8 @@ def _analyse_functional_connectivity(
         metadata                   = recording._analysis_cache.metadata,
         bin_size_sec               = bin_size_sec,
         correlation_threshold      = correlation_threshold,
+        random_seed                = random_seed,
+        mode                       = mode,
         adjacency_matrix           = adjacency_matrix,
         total_edge_weights         = 0.0,
         average_edge_weights       = 0.0,
@@ -67,7 +78,10 @@ def _analyse_functional_connectivity(
             adjacency_matrix,
             0.0
             )
-    result.adjacency_matrix = adjacency_matrix
+    if mode == RecordingView.FunctionalConnectivityMode.ABSOLUTE_ADJACENCY_MATRIX:
+        adjacency_matrix = np.abs(adjacency_matrix)
+    result.adjacency_matrix   = adjacency_matrix
+    positive_adjacency_matrix = np.maximum(adjacency_matrix, 0.0)
 
     # Build weighted FC graph
     graph = nx.from_numpy_array(adjacency_matrix)
@@ -89,14 +103,29 @@ def _analyse_functional_connectivity(
     result.modularity_index = 0.0
     try:
         # If all nodes are in one community, then mmodularity is effectively 0
-        result.graph_partition  = community_louvain.best_partition(graph, weight="weight") # dict {node: community_id}
+        result.graph_partition  = community_louvain.best_partition(
+            graph,
+            weight       = "weight",
+            random_state = random_seed,
+            ) # dict {node: community_id}
         if len(set(result.graph_partition.values())) > 1:
             result.modularity_index = float(community_louvain.modularity(result.graph_partition, graph, weight="weight"))
     except:
         ...
 
     # Betweenness centrality (weighted)
-    betweenness_centrality            = nx.betweenness_centrality(graph, weight="weight", normalized=True)
-    result.max_betweenness_centrality = float(max(betweenness_centrality.values())) if betweenness_centrality else 0.0
+    positive_graph = nx.from_numpy_array(positive_adjacency_matrix)
+    if positive_graph.number_of_edges() > 0:
+        for _, _, data in positive_graph.edges(data=True):
+            data["distance"] = 1.0 / data["weight"]
+
+        betweenness_centrality = nx.betweenness_centrality(
+            positive_graph,
+            weight     = "distance",
+            normalized = True,
+            )
+        result.max_betweenness_centrality = (
+            float(max(betweenness_centrality.values())) if betweenness_centrality else 0.0
+            )
 
     return result

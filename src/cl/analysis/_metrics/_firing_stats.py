@@ -10,9 +10,13 @@ def _analyse_firing_stats(
     """
     See RecordingView.analyse_firing_stats()
     """
+    if bin_size_sec <= 0:
+        raise ValueError("bin_size_sec must be greater than zero")
     sampling_frequency      = recording._analysis_cache.metadata.sampling_frequency
     channel_count           = recording._analysis_cache.metadata.channel_count
     bin_size_frames         = int(sampling_frequency * bin_size_sec)
+    if bin_size_frames < 1:
+        raise ValueError("bin_size_sec must be at least one sample frame")
     spike_frames_by_channel = recording._analysis_cache.get_spike_frames_by_channel()
     spike_count_array       = recording._analysis_cache.get_spike_count_per_time_bin(bin_size=bin_size_frames)
 
@@ -38,12 +42,12 @@ def _analyse_firing_stats(
             channel_ISI_var[ch]  = isi.var()
 
     # Summary metrics
-    mean_firing_per_channel = np.mean(firing_counts, axis=1)
-    var_firing_per_channel  = np.var(firing_counts, axis=1)
+    mean_firing_per_channel = np.mean(firing_rates, axis=1)
+    var_firing_per_channel  = np.var(firing_rates, axis=1)
 
     culture_mean_firing     = mean_firing_per_channel.mean()
     culture_var_firing      = var_firing_per_channel.mean()
-    culture_max_firing      = firing_counts.max()
+    culture_max_firing      = firing_rates.max()
 
     channel_ISI_mean_valid  = channel_ISI_mean[~np.isnan(channel_ISI_mean)]
     culture_ISI_mean        = float(np.nanmean(channel_ISI_mean)) if channel_ISI_mean_valid.size > 0 else float("nan") # Guard for RuntimeWarning when ISI is NaN for all channels

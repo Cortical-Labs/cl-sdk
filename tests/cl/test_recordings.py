@@ -20,7 +20,7 @@ import cl
 import cl.neurons
 from cl import ChannelSet, StimDesign
 from cl.error import UnsafeOperationError
-from cl.recording import _utcdatestring
+from cl.recording import Recording, _utcdatestring
 from cl.util import RecordingView, AttributesView
 
 
@@ -29,6 +29,16 @@ from cl.util import RecordingView, AttributesView
 def _open_recording(path: Path) -> RecordingView:
     """Open a recording and return the RecordingView."""
     return RecordingView(str(path))
+
+
+def _assert_recording_process_pipes_closed(recording: Recording) -> None:
+    """Assert that a completed recording released its subprocess pipes."""
+    assert recording._process is not None
+    assert recording._process._popen is not None
+    assert recording._process._popen.stdin is not None
+    assert recording._process._popen.stdout is not None
+    assert recording._process._popen.stdin.closed
+    assert recording._process._popen.stdout.closed
 
 
 def _write_minimal_recording_attributes(attrs):
@@ -130,12 +140,12 @@ def _assert_timestamps_relative_to_start(view: RecordingView):
     duration = view.attributes["duration_frames"]
     if view.spikes is not None:
         for spike in view.spikes:
-            assert 0 <= spike["timestamp"] <= duration, \
-                f"Spike timestamp {spike['timestamp']} out of range [0, {duration}]"
+            assert 0 <= spike["timestamp"] < duration, \
+                f"Spike timestamp {spike['timestamp']} out of range [0, {duration})"
     if view.stims is not None:
         for stim in view.stims:
-            assert 0 <= stim["timestamp"] <= duration, \
-                f"Stim timestamp {stim['timestamp']} out of range [0, {duration}]"
+            assert 0 <= stim["timestamp"] < duration, \
+                f"Stim timestamp {stim['timestamp']} out of range [0, {duration})"
 
 def test_recording(mocker: MockerFixture, tmp_path: Path):
     os.environ["CL_SDK_ACCELERATED_TIME"] = "1"
@@ -176,6 +186,7 @@ def test_recording(mocker: MockerFixture, tmp_path: Path):
 
         recording.stop()
         recording.wait_until_stopped()
+        _assert_recording_process_pipes_closed(recording)
 
     # Check that the recording was created successfully
     expected_fname_prefix  = _utcdatestring(mock_datetime.now())
@@ -693,6 +704,84 @@ def test_spike_timing_in_recording(tmp_path: Path):
         view.close()
 
 
+@pytest.mark.parametrize("accelerated_time", ["0", "1"])
+def test_recording_output_stays_within_stop_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    accelerated_time: str,
+):
+    """Ensure regular and closed-loop recordings stay within their boundaries."""
+    monkeypatch.setenv("CL_SDK_ACCELERATED_TIME", accelerated_time)
+    regular_duration_frames = 50_000
+
+    with cl.open() as neurons:
+        # Regular recording: stop at an explicit boundary without entering a loop.
+        regular_events = neurons.create_data_stream(name="regular_events")
+        regular_recording = neurons.record(
+            file_location     = str(tmp_path),
+            file_suffix       = "regular",
+            stop_after_frames = regular_duration_frames,
+        )
+        regular_start = regular_recording.start_timestamp
+
+        regular_events.append(
+            regular_start + regular_duration_frames - 1,
+            {"name": "before_boundary"},
+        )
+        regular_events.append(
+            regular_start + regular_duration_frames,
+            {"name": "at_boundary"},
+        )
+        regular_events.append(
+            regular_start + regular_duration_frames + 1,
+            {"name": "after_boundary"},
+        )
+        regular_recording.stop()
+        regular_path = Path(regular_recording.file["path"])
+
+        # Closed-loop recording: stop after the loop advances the main read cursor.
+        closed_loop_events = neurons.create_data_stream(name="closed_loop_events")
+        closed_loop_recording = neurons.record(
+            file_location = str(tmp_path),
+            file_suffix   = "closed_loop",
+        )
+        closed_loop_start = closed_loop_recording.start_timestamp
+        closed_loop_event_timestamp: int | None = None
+
+        for tick in neurons.loop(ticks_per_second=100, stop_after_seconds=0.2):
+            if tick.iteration == 0:
+                closed_loop_event_timestamp = tick.analysis.start_timestamp
+                closed_loop_events.append(
+                    closed_loop_event_timestamp,
+                    {"name": "inside_loop"},
+                )
+
+        closed_loop_recording.stop()
+        closed_loop_path = Path(closed_loop_recording.file["path"])
+
+    with _open_recording(regular_path) as recording_view:
+        _assert_valid_recording_attributes(recording_view.attributes)
+        _assert_timestamps_relative_to_start(recording_view)
+        assert recording_view.samples is not None
+        assert recording_view.samples.shape[0] <= regular_duration_frames
+        assert recording_view.data_streams is not None
+        assert list(recording_view.data_streams["regular_events"].keys()) == [
+            regular_duration_frames - 1,
+        ]
+
+    assert closed_loop_event_timestamp is not None
+    with _open_recording(closed_loop_path) as recording_view:
+        _assert_valid_recording_attributes(recording_view.attributes)
+        _assert_timestamps_relative_to_start(recording_view)
+        duration_frames = recording_view.attributes["duration_frames"]
+        assert recording_view.samples is not None
+        assert recording_view.samples.shape[0] <= duration_frames
+        assert recording_view.data_streams is not None
+        assert list(recording_view.data_streams["closed_loop_events"].keys()) == [
+            closed_loop_event_timestamp - closed_loop_start,
+        ]
+
+
 def test_data_stream_timing_in_recording(tmp_path: Path):
     """
     Verify data stream events have correct timestamps relative to recording start,
@@ -958,6 +1047,7 @@ def test_recording_auto_stop_accelerated(tmp_path: Path):
             stop_after_seconds=auto_stop_sec,
         )
         recording.wait_until_stopped()
+        _assert_recording_process_pipes_closed(recording)
 
     h5_files = list(tmp_path.glob("*.h5"))
     assert len(h5_files) == 1

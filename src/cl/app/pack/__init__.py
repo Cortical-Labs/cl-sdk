@@ -65,12 +65,12 @@ named `<folder_name>.zip`.
 **Note:** A warning (not error) is issued if the uncompressed package size exceeds 100 MB.
 
 Example:
-    Package an application:
-        ```shell
-        cd my-app
-        python -m cl.app.pack
-        # Creates ../my-app.zip
-        ```
+    ```shell
+    # Package an application
+    cd my-app
+    python -m cl.app.pack
+    # Creates ../my-app.zip
+    ```
 """
 
 __all__: list[str] = []  # Nothing to export

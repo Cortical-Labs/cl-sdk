@@ -253,6 +253,13 @@ class IpcProcess:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 self._popen.wait(timeout=timeout)
 
+                if self._reader_thread is not None:
+                    self._reader_thread.join()
+
+                for pipe in (self._popen.stdin, self._popen.stdout):
+                    if pipe is not None and not pipe.closed:
+                        pipe.close()
+
     def terminate(self) -> None:
         if self.is_alive() and self._popen is not None:
             self._popen.terminate()

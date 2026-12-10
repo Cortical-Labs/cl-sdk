@@ -22,7 +22,7 @@ import time
 import traceback
 from abc import ABC, abstractmethod
 
-from ._data_buffer import SharedDataBuffer, SpikeRecord, StimRecord
+from ._data_buffer import DEFAULT_FRAMES_PER_SECOND, SharedDataBuffer, SpikeRecord, StimRecord
 from ._subprocess import PopenProcess
 
 _logger = logging.getLogger("cl.base_producer")
@@ -198,7 +198,7 @@ class BaseProducer(ABC):
         frames_per_second: int,
         start_timestamp  : int = 0,
         duration_frames  : int = 0,
-        tick_rate_hz     : int = 5000,
+        tick_rate_hz     : int = DEFAULT_FRAMES_PER_SECOND,
     ):
         self._channel_count     = channel_count
         self._frames_per_second = frames_per_second
@@ -291,6 +291,9 @@ class BaseProducer(ABC):
                 self._cleanup_after_failed_start()
                 raise TimeoutError("Producer did not start within timeout")
             time.sleep(0.01)
+
+        # Allow the buffer to detect if this process fails so that it does not hang
+        self._buffer._producer_handle = self._process
 
         self._started = True
         _logger.info("Producer started")

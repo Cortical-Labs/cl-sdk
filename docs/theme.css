@@ -10,6 +10,26 @@
     --sidebar-gap: 10px;
 }
 
+html {
+    font-family: -apple-system,
+        system-ui,
+        BlinkMacSystemFont,
+        "Segoe UI",
+        Roboto,
+        "Helvetica Neue",
+        Oxygen,
+        Ubuntu,
+        Cantarell,
+        "Liberation Sans",
+        "DejaVu Sans",
+        "Apple Color Emoji",
+        "Segoe UI Emoji",
+        "Segoe UI Symbol",
+        Arial,
+        sans-serif;
+    font-weight: 400;
+}
+
 .pdoc {
     --text: #212529;
     --muted: #6c757d;

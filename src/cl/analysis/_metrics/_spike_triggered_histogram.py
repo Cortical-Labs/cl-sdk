@@ -1,3 +1,4 @@
+import math
 from itertools import combinations
 
 import numpy as np
@@ -16,6 +17,14 @@ def _analyse_spike_triggered_histogram(
     """
     See RecordingView.analyse_spike_triggered_histogram()
     """
+    if bin_size_sec <= 0:
+        raise ValueError("bin_size_sec must be greater than zero")
+    if start_sec < 0 or end_sec < 0:
+        raise ValueError("histogram windows cannot be negative")
+    if start_sec == 0 and end_sec == 0:
+        raise ValueError("start_sec and end_sec cannot both be zero")
+    if num_channels < 1:
+        raise ValueError("num_channels must be greater than zero")
     from .._metrics._mea_layout import (
         _COMMON_GROUND_CHANNELS,
         _COMMON_REFERENCE_CHANNELS,
@@ -25,7 +34,6 @@ def _analyse_spike_triggered_histogram(
         raise ValueError("Recording does not conform to common MEA layout.")
 
     sampling_frequency      = recording._analysis_cache.metadata.sampling_frequency
-    duration_secs           = recording.attributes["duration_seconds"]
     channel_count           = recording.attributes["channel_count"]
     excluded_channels       = _COMMON_GROUND_CHANNELS + _COMMON_REFERENCE_CHANNELS
     spike_frames_by_channel = recording._analysis_cache.get_spike_frames_by_channel()
@@ -35,6 +43,16 @@ def _analyse_spike_triggered_histogram(
             channel : frames / sampling_frequency
             for channel, frames in spike_frames_by_channel.items()
         }
+    max_spike_time_sec = max(
+        (
+            float(frames[-1]) / sampling_frequency
+            for frames in spike_frames_by_channel.values()
+            if frames.size > 0
+        ),
+        default = 0.0,
+        )
+    n_duration_bins = max(1, math.ceil(max_spike_time_sec / bin_size_sec))
+    duration_secs   = n_duration_bins * bin_size_sec
     mean_firing_rate_by_channel_hz = \
         np.array([
             len(frames) / duration_secs

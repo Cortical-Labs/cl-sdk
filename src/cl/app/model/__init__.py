@@ -6,9 +6,8 @@
 This module defines reusable types and Pydantic models used across applications
 for configuration and data representation. These types provide:
 
-- **Annotated constraints**: Type aliases with built-in validation to ensure
-    parameter values stay within safe operational ranges (e.g., stimulation
-    amplitudes between 0 (exclusive) to 3 (inclusive) µA, pulse widths in 20 µs steps).
+- **Annotated constraints**: Type aliases with built-in validation for
+    parameter values (e.g., positive stimulation amplitudes and pulse widths in 20 µs steps).
 
 - **Custom UI rendering**: Special formatting hints for the web-based configuration
     editor, providing enhanced input controls like channel pickers and duration
@@ -27,16 +26,15 @@ for configuration and data representation. These types provide:
 
 ### Stimulation Types
 
-Constrained types for defining electrical stimulation parameters within hardware
-limits:
+Constrained types for defining electrical stimulation parameters:
 
-- `StimAmplitudeMicroAmps`: range (0.0, 3.0] µA in absolute terms
+- `StimAmplitudeMicroAmps`: positive amplitude in µA; above 9.0 µA may be rejected under default system limits
 - `StimPulseWidthMicroSeconds`: range (0, 10000] µs in 20 µs steps
 - `StimFrequencyHz`: range (0.0, 200.0] Hz
 - `StimmableChannel`: Valid channel numbers (0-63, excluding 0, 4, 7, 56, 63)
 - `ChannelList`: Lists of channels with custom picker UI
 
-**Important**: Total charge delivered per stim pulse should not exceed 3 nC.
+**Important**: Charge delivered per pulse component should not exceed 3 nC.
 
 ### Composite Models
 

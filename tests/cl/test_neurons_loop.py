@@ -1,5 +1,6 @@
 import time
 import os
+from threading import Thread
 
 import numpy as np
 
@@ -26,6 +27,55 @@ def test_neurons_timestamp():
         end_ts    = neurons.timestamp()
         duration_sec = (end_ts - start_ts) / neurons.get_frames_per_second()
         np.testing.assert_allclose(wait_secs, duration_sec, atol=0.1)
+
+
+def test_neurons_read_rejects_second_thread():
+    """Reads reject a second thread on the same Neurons instance."""
+    os.environ["CL_SDK_ACCELERATED_TIME"] = "0"
+    with cl.open() as neurons:
+        errors: list[Exception] = []
+
+        def _read_from_worker(frame_count: int) -> None:
+            try:
+                neurons.read(frame_count)
+            except Exception as error:
+                errors.append(error)
+
+        thread_a = Thread(target=lambda: _read_from_worker(75_000))
+        thread_b = Thread(target=lambda: _read_from_worker(250))
+        thread_a.start()
+        thread_b.start()
+        thread_a.join(timeout=1)
+        thread_b.join(timeout=1)
+
+        assert not thread_a.is_alive()
+        assert not thread_b.is_alive()
+        assert len(errors) == 2
+        assert all(isinstance(error, RuntimeError) for error in errors)
+        assert all("Multi-threaded use" in str(error) for error in errors)
+
+
+def test_neurons_loop_rejects_second_thread():
+    """Closed loops reject a second thread on the same Neurons instance."""
+    os.environ["CL_SDK_ACCELERATED_TIME"] = "0"
+    with cl.open() as neurons:
+        errors: list[Exception] = []
+
+        def _loop_from_worker() -> None:
+            try:
+                next(iter(neurons.loop(ticks_per_second=100, stop_after_ticks=1)))
+            except Exception as error:
+                errors.append(error)
+
+        worker = Thread(target=_loop_from_worker)
+        worker.start()
+        worker.join(timeout=1)
+
+        assert not worker.is_alive()
+        assert len(errors) == 1
+        assert isinstance(errors[0], RuntimeError)
+        assert "Multi-threaded use" in str(errors[0])
+
 
 def test_neurons_timestamp_accelerated():
     """
@@ -60,14 +110,16 @@ def test_neurons_read():
 
         # Test 1: Normal read
         frames_to_read = 2500
-        start_ts       = neurons.timestamp()
-        frames         = neurons.read(frames_to_read, None)
+        start_ts       = neurons.timestamp() + 2_500  # Small offset allows expected to be deterministic
+        frames         = neurons.read(frames_to_read, start_ts)
 
         calculated = start_ts + len(frames)
         expected   = start_ts + frames_to_read
         delta      = abs(calculated - expected)
         print(f"\nTest 1 - Normal read: {calculated=}, {expected=}, {delta=}")
         assert delta <= READ_FRAMES_TOL
+        assert neurons._shared_buffer is not None
+        assert neurons._shared_buffer.requested_timestamp == expected
 
         # Test 2: Reading from > 5 secs in the past
         with pytest.raises(Exception):

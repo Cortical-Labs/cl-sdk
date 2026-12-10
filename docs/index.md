@@ -51,7 +51,7 @@ Once a recording is made, a HDF5 file will be generated in the `/data/recordings
 
 The `Neurons.loop()` method provides a low latency time-driven way to interact with BNNs, up to maximum iteration frequency of 25 kHz.
 
-Within each loop iteration, the system exposes all spikes detected since the previous iteration via the `tick.analysis.spikes` list, enabling closed-loop algorithms to react to neural activity at timescales comparable to the underlying sampling and stimulation hardware, without requiring users to manage low-level buffering, polling, or synchronisation.
+Within each loop iteration, the system exposes all spikes detected since the previous iteration via the `DetectionResult.spikes` list, enabling closed-loop algorithms to react to neural activity at timescales comparable to the underlying sampling and stimulation hardware, without requiring users to manage low-level buffering, polling, or synchronisation.
 
 ```python
 import cl
@@ -81,17 +81,17 @@ Spike(timestamp=2707292259, channel=52)
 Spike(timestamp=2707292898, channel=62)
 ```
 
-A `Spike` object is created for each spike detected by the system, and these are placed in a list at `LoopTick.analysis`.`spikes`. Spike objects expose the following properties:
+A `Spike` object is created for each spike detected by the system, and these are placed in a list at `LoopTick.analysis`'s **spikes** attribute. Spike objects expose the following properties:
 
-| Property    | Data                                                                 |
-|:----------- |:-------------------------------------------------------------------- |
-| `channel`   | Which channel the spike was detected on                              |
-| `timestamp` | Timestamp of the sample that triggered the detection of the spike    |
-| `samples`   | NumPy array of 75 floating point µV sample values around `timestamp` |
+| Property          | Data                                                                       |
+|:------------------|:---------------------------------------------------------------------------|
+| `Spike.channel`   | Which channel the spike was detected on                                    |
+| `Spike.timestamp` | Timestamp of the sample that triggered the detection of the spike          |
+| `Spike.samples`   | NumPy array of 75 floating point µV sample values around `Spike.timestamp` |
 
-Note that `samples` provides 1 ms (25 samples) before, and 2 ms (50 samples) from the moment of detection, with the values mean-centered at the time of detection. As it is common for a loop body to process a detected spike within 2 ms of it occurring, the samples data is loaded only on request. Be aware that accessing `Spike.samples` before 2 ms has passed will block until the requested data is available, i.e., your code could wait for up to 2 ms
+Note that `Spike.samples` provides 1 ms (25 samples) before, and 2 ms (50 samples) from the moment of detection, with the values mean-centered at the time of detection. As it is common for a loop body to process a detected spike within 2 ms of it occurring, the samples data is loaded only on request. Be aware that accessing `Spike.samples` before 2 ms has passed will block until the requested data is available, i.e., your code could wait for up to 2 ms
 
-The `Neurons.loop()` also exposes `tick.analysis.stims`, which contains a list of `Stim` objects
+The `Neurons.loop()` also exposes `DetectionResult.stims`, which contains a list of `Stim` objects
 that serve as a record of stimulation that began during the previous tick. The following 25 kHz loop
 stimulates in response to each detected spike, then collates and later prints detected spikes and stims:
 
@@ -359,6 +359,8 @@ example_set = [8, 9, 10]
 ChannelSet(example_set)
 ```
 
+All channel indices from `0` through `63` are valid in a `ChannelSet`. Grounded channels `0`, `7`, `56` and `63`, and the reference channel `4`, cannot be stimulated and will be ignored if included in a `ChannelSet`.
+
 ### StimDesign
 
 A `StimDesign` object stores the parameters of a mono-, bi-, or tri-phasic stim by specifying 2, 4 or 6 pairs of arguments respectively.
@@ -431,8 +433,8 @@ burst_design = BurstDesign(20, 40)
 
 with cl.open() as neurons:
     stim_plan = neurons.create_stim_plan() # Create Stim Plan
-    stim_plan.stim(channel_set1(...),stim_design1(...),burst_design(...)) # Add first set to plan
-    stim_plan.stim(channel_set2(...),stim_design2(...),burst_design(...)) # Add second set to plan
+    stim_plan.stim(channel_set1, stim_design1, burst_design) # Add first set to plan
+    stim_plan.stim(channel_set2, stim_design2, burst_design) # Add second set to plan
     stim_plan.run()
 ```
 

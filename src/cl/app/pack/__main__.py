@@ -17,6 +17,9 @@ import re
 import sys
 import zipfile
 from pathlib import Path
+from typing import Any
+
+from ..util import _missing_config_fields
 
 # Patterns to exclude from the package
 _EXCLUDE_PATTERNS = {
@@ -262,6 +265,28 @@ def _validate_import(target: Path) -> tuple[list[str], type | None]:
 
     return errors, config_class
 
+def _validate_config_data(
+    config_class: BaseModel,
+    data: dict[str, Any],
+    config_name: str,
+) -> list[str]:
+    """Validate config data and require fields populated by the system editor."""
+    try:
+        config = config_class(**data)
+    except Exception as e:
+        return [f"{config_name} does not match config schema: {e}"]
+
+    config_data = config.model_dump()
+    provided_data = config.model_dump(exclude_unset=True)
+    missing_fields = _missing_config_fields(config_data, provided_data)
+    if not missing_fields:
+        return []
+
+    return [
+        f"{config_name} omits fields required by the system configuration editor: "
+        f"{', '.join(missing_fields)}"
+    ]
+
 def _validate_configs(target: Path, config_class: type | None) -> list[str]:
     """
     Validate default.json and preset configurations.
@@ -298,11 +323,7 @@ def _validate_configs(target: Path, config_class: type | None) -> list[str]:
         if "timeout_s" not in data:
             errors.append("default.json missing required field: 'timeout_s'")
 
-        # Try to deserialize as config object
-        try:
-            config_class(**data)
-        except Exception as e:
-            errors.append(f"default.json does not match config schema: {e}")
+        errors.extend(_validate_config_data(config_class, data, "default.json"))
 
     # Validate presets
     presets_dir = target / "presets"
@@ -335,11 +356,7 @@ def _validate_configs(target: Path, config_class: type | None) -> list[str]:
             if "timeout_s" not in data:
                 errors.append(f"{preset_file.name} missing required field: 'timeout_s'")
 
-            # Try to deserialize as config object
-            try:
-                config_class(**data)
-            except Exception as e:
-                errors.append(f"{preset_file.name} does not match config schema: {e}")
+            errors.extend(_validate_config_data(config_class, data, preset_file.name))
 
     return errors
 

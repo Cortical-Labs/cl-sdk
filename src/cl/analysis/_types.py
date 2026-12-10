@@ -13,17 +13,17 @@ from ._bursts import Bursts
 # Array types
 #
 
-def _ndarray_to_list(array: Array2DInt | Array2DFloat) -> list:
+def _ndarray_to_list(array: Array1DInt | Array1DFloat | Array2DInt | Array2DFloat) -> list:
     """ Convert a NumPy array to list. """
     return array.tolist()
 
-def _list_to_1darray_int(lst: list) -> Array2DInt:
+def _list_to_1darray_int(lst: list) -> Array1DInt:
     """ Convert a list to a 1D integer NumPy array. """
     array = np.array(lst, dtype=int)
     assert len(array.shape) == 1, f"Array expected to be 1D but have shape {array.shape}"
     return array
 
-def _list_to_1darray_float(lst: list) -> Array2DFloat:
+def _list_to_1darray_float(lst: list) -> Array1DFloat:
     """ Convert a list to a 1D integer NumPy array. """
     array = np.array(lst, dtype=float)
     assert len(array.shape) == 1, f"Array expected to be 1D but have shape {array.shape}"

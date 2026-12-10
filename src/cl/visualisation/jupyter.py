@@ -21,6 +21,7 @@ def display_visualiser(
     data_streams   : list[str]  | None = None,
     use_sidebar    : bool              = True,
     aspect_ratio   : float | None      = None,
+    **kwargs,
 ):
     """
     Display a custom visualiser in a Jupyter notebook.
@@ -32,6 +33,11 @@ def display_visualiser(
         use_sidebar: Whether to enable the sidebar layout for the visualiser, when used in Jupyter notebook/lab environment.
         aspect_ratio: Optional aspect ratio (width / height) for the visualiser display area. If not provided, height is determined from the content.
     """
+    ssh_tunnel_port = kwargs.pop('ssh_tunnel_port', None)
+    if kwargs:
+        unexpected = next(iter(kwargs))
+        raise TypeError(f"display_visualiser() got an unexpected keyword argument '{unexpected}'")
+
     from IPython.display import HTML, display
     display(
         HTML(
@@ -41,6 +47,7 @@ def display_visualiser(
                 data_streams    = data_streams,
                 use_sidebar     = use_sidebar,
                 aspect_ratio    = aspect_ratio,
+                ssh_tunnel_port = ssh_tunnel_port,
             )
         )
     )
@@ -60,6 +67,7 @@ def show_activity(
         focus_on_channels: Channel or list of channels to focus on initially.
         **kwargs: Additional query parameters to pass to the visualiser.
     """
+    ssh_tunnel_port = kwargs.pop('ssh_tunnel_port', None)
 
     # TODO: Add proper support
     # Handle focus_on_channels parameter by adding to kwargs
@@ -86,9 +94,10 @@ def show_activity(
     display(
         HTML(
             create_iframe_visualiser(
-                iframe_url   = iframe_url,
-                use_sidebar  = use_sidebar,
-                aspect_ratio = 16 / 9,
+                iframe_url      = iframe_url,
+                use_sidebar     = use_sidebar,
+                aspect_ratio    = 16 / 9,
+                ssh_tunnel_port = ssh_tunnel_port,
             )
         )
     )

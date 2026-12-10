@@ -38,15 +38,21 @@ class AnalysisResult(BaseModel):
         if isinstance(fpath, str):
             fpath = Path(fpath)
 
-        def with_int_key(dct: dict) -> dict:
-            """ Parses potentially integer dict keys. """
-            return {
-                int(k) if isinstance(k, str) and k.lstrip('-').isdigit() else k : v
-                for k, v in dct.items()
-                }
+        def with_json_key(dct: dict) -> dict:
+            """ Parses potentially integer or channel-pair dict keys. """
+            parsed_dct = {}
+            for key, value in dct.items():
+                if isinstance(key, str) and key.lstrip("-").isdigit():
+                    key = int(key)
+                elif isinstance(key, str):
+                    key_parts = key.split(",")
+                    if len(key_parts) == 2 and all(part.lstrip("-").isdigit() for part in key_parts):
+                        key = tuple(int(part) for part in key_parts)
+                parsed_dct[key] = value
+            return parsed_dct
 
         with open(fpath, "r") as f:
-            data = json.load(f, object_hook=with_int_key)
+            data = json.load(f, object_hook=with_json_key)
 
         return TypeAdapter(cls).validate_python(data, extra="forbid")
 
@@ -59,6 +65,6 @@ class AnalysisResult(BaseModel):
         if isinstance(fpath, str):
             fpath = Path(fpath)
 
-        data = self.model_dump()
+        data = self.model_dump(mode="json")
         with open(fpath, "w") as f:
             json.dump(data, f, indent=4)

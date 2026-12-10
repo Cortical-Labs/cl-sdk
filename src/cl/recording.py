@@ -10,6 +10,7 @@ from urllib.parse import quote as url_escape
 from uuid import uuid4
 
 from . import Spike, Stim, _logger
+from ._sim._data_buffer import SPIKE_SAMPLES_AFTER
 from ._sim._recording_process import InitDataStreamCmd, StopCmd, recording_command_to_message
 from ._sim._recording_writer import RecordingWriter
 from ._sim._subprocess import IpcProcess
@@ -179,6 +180,7 @@ class Recording:
             stop_after_frames = int(stop_after_seconds * self._neurons.get_frames_per_second())
         if stop_after_frames is not None:
             self._scheduled_stop_timestamp = self.start_timestamp + stop_after_frames
+        self._stop_timestamp: int | None = self._scheduled_stop_timestamp
 
         # ── Decide mode: "process" (normal) or "direct" (temp recording) ──
         shared_buffer = getattr(_neurons, '_shared_buffer', None)
@@ -208,11 +210,16 @@ class Recording:
                     self.start_timestamp - from_frames_ago,
                 )
 
-            # If reading from the past, adjust start_timestamp so relative
-            # timestamps in the H5 file begin at 0.
-            if read_from_ts < self.start_timestamp:
+            # Align the recording start with the requested read position so that relative timestamps in the H5 file begin at 0.
+            if read_from_ts != self.start_timestamp:
+                # A future `from_timestamp` shifts the whole recording window forward, so the scheduled stop moves with the start to
+                # match device behaviour. A past request keeps recording for the requested duration from now, so its stop is unchanged.
+                if read_from_ts > self.start_timestamp and self._scheduled_stop_timestamp is not None:
+                    self._scheduled_stop_timestamp += read_from_ts - self.start_timestamp
                 self.start_timestamp = read_from_ts
                 self.attributes["start_timestamp"] = self.start_timestamp
+
+            self._stop_timestamp = self._scheduled_stop_timestamp
 
             # Start the recording subprocess
             buffer_name = shared_buffer.get_name_prefix()
@@ -255,7 +262,7 @@ class Recording:
                     "include_data_streams"   : include_data_streams,
                     "exclude_data_streams"   : list(self._exclude_data_streams),
                     "initial_attributes"     : dict(self.attributes),
-                    "auto_stop_timestamp"    : self._scheduled_stop_timestamp,
+                    "auto_stop_timestamp"    : self._stop_timestamp,
                 },
             })
 
@@ -407,7 +414,7 @@ class Recording:
         self.status = "stopped"
 
         # Determine stop timestamp
-        current_timestamp = self._neurons.timestamp()
+        current_timestamp = self._neurons._recording_stop_timestamp()
         stop_timestamp    = current_timestamp
         if self._scheduled_stop_timestamp is not None:
             stop_timestamp = max(current_timestamp, self._scheduled_stop_timestamp)
@@ -422,6 +429,9 @@ class Recording:
             last_stim_ts = getattr(self._neurons, "_last_published_stim_timestamp", None)
             if last_stim_ts is not None and last_stim_ts > stop_timestamp:
                 stop_timestamp = last_stim_ts
+
+        self._stop_timestamp = stop_timestamp
+        assert self._stop_timestamp is not None, "Stopping a recording requires a stop timestamp"
 
         # Compute final time-based attributes
         self._compute_stop_attributes(stop_timestamp)
@@ -443,9 +453,12 @@ class Recording:
             # Process mode: ensure the data producer has advanced past stop_timestamp
             if shared_buffer is not None and getattr(self._neurons, '_use_accelerated_time', False):
                 # Buffer runs at 25kHz — stop_timestamp is already in buffer units
-                if shared_buffer.requested_timestamp < stop_timestamp:
-                    shared_buffer.requested_timestamp = stop_timestamp
-                shared_buffer.wait_for_timestamp(stop_timestamp, timeout_seconds=30.0)
+                required_timestamp = stop_timestamp
+                if self._include_spikes:
+                    required_timestamp += SPIKE_SAMPLES_AFTER
+                if shared_buffer.requested_timestamp < required_timestamp:
+                    shared_buffer.requested_timestamp = required_timestamp
+                shared_buffer.wait_for_timestamp(required_timestamp, timeout_seconds=None)
 
             # Unregister atexit callback since we're stopping gracefully
             if self._atexit_callback_handle is not None:
@@ -463,9 +476,14 @@ class Recording:
 
             # Send stop command with 25kHz stop timestamp (buffer rate),
             # and final attributes (which contain external 25kHz timestamps) for the subprocess
-            self._send_process_command(StopCmd(stop_timestamp, dict(self.attributes), ds_attrs, datastream_stop_count))
+            self._send_process_command(StopCmd(
+                stop_timestamp         = self._stop_timestamp,
+                final_attributes       = dict(self.attributes),
+                data_stream_attributes = ds_attrs,
+                datastream_stop_count  = datastream_stop_count,
+            ))
             self._stopped_event.wait(timeout=30.0)
-            if self._process is not None and self._process.is_alive():
+            if self._process is not None:
                 self._process.join(timeout=5.0)
 
         # Remove from active recordings list
@@ -507,11 +525,12 @@ class Recording:
     def _finalise_auto_stop(self) -> None:
         """Called when the recording subprocess finished on its own (auto-stop)."""
         self.status = "stopped"
-        stop_ts = self._scheduled_stop_timestamp or self._neurons.timestamp()
-        self._compute_stop_attributes(stop_ts)
+        if self._stop_timestamp is None:
+            raise RuntimeError("Recording stopped without an authoritative stop timestamp")
+        self._compute_stop_attributes(self._stop_timestamp)
         with contextlib.suppress(ValueError):
             self._neurons._recordings.remove(self)
-        if self._process is not None and self._process.is_alive():
+        if self._process is not None:
             self._process.join(timeout=5.0)
 
     def _atexit_cleanup(self) -> None:

@@ -5,6 +5,7 @@ import contextlib
 from collections.abc import Generator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, cast
+from enum import StrEnum
 
 import numpy as np
 
@@ -17,14 +18,15 @@ if TYPE_CHECKING:
     from tables.earray import EArray
 
 
-from . import (
+from .util import (
     from_msgpacked,
     binary_search,
     binary_search_range,
-    restricted_unpickling
+    restricted_unpickling,
+    deprecated
 )
 
-from ..analysis import (
+from .analysis import (
     Array1DFloat,
     AnalysisResultFiringStats,
     AnalysisResultNetworkBursts,
@@ -36,9 +38,9 @@ from ..analysis import (
     AnalysisResultsFunctionalConnectivity
     )
 
-from ..error import UnsafeOperationError
+from .error import UnsafeOperationError
 
-from ..import Spike
+from . import Spike
 
 #
 # RecordingView class definition
@@ -380,7 +382,7 @@ class RecordingView:
         maximum_timestamp: int | None = None
         ):
         """
-        Sets the timestamp range for all analysis function. When `None`, minimum
+        Sets the timestamp range for all analysis functions. When `None`, minimum
         timestamp will be `0` and maximum timestamp will be the maximum timestamp
         contained in the recording.
 
@@ -401,6 +403,7 @@ class RecordingView:
         Args:
             bin_size_sec: Size of each time bin in seconds used to aggregate spike counts.
                           When this is set to `1.0` second, the results can be interpreted as Hertz.
+                          The value must represent at least one sample frame.
 
         Returns:
             `cl.analysis.AnalysisResultFiringStats`:
@@ -428,11 +431,12 @@ class RecordingView:
         across multiple channels, classifying them as network bursts.
 
         Args:
-            bin_size_sec:        Size of each time bin in seconds.
+            bin_size_sec:        Size of each time bin in seconds. The value must represent at least
+                                 one sample frame.
             onset_freq_hz:       Per channel spike rate in Hz to mark a burst onset.
             offset_freq_hz:      Per channel spike rate in Hz to mark a burst offset.
-            min_active_channels: Scalar constant to apply to the onset / offset
-                                 frequencies.
+            min_active_channels: Number of channels used to scale the onset and offset
+                                 population-rate thresholds.
 
         Returns:
             `cl.analysis.AnalysisResultNetworkBursts`:
@@ -471,7 +475,8 @@ class RecordingView:
         4. Calculates spike counts for each avalanche as well as durations in number of time bins.
 
         Args:
-            bin_size_sec:               Size of each time bin in seconds.
+            bin_size_sec:               Size of each time bin in seconds. The value must represent at least
+                                        one sample frame.
             percentile_threshold:       A percentile value (0 to 1) used to calculate a threshold for detecting bursts.
                                         If percentile > 0, the threshold is determined as the percentile of the summed network activity.
                                         If percentile == 0, the threshold is set to 0.
@@ -480,7 +485,8 @@ class RecordingView:
                                         Recommend values between (3-6).
             min_spike_count_threshold:  Minimum threshold for spike counts in avalanches for calculating the size exponent.
                                         Recommend values between (8-20).
-            n_boostraps:                Number of random resampling iterations used to estimate the variability of the beta exponent.
+            n_bootstraps:               Number of random resampling iterations used to estimate the variability of the beta exponent.
+            random_seed:                Seed used for reproducible beta-exponent bootstrapping.
 
 
         Returns:
@@ -624,6 +630,10 @@ class RecordingView:
               where each histogram represents the timing of target-channel spikes relative to trigger-channel
               spikes within a fixed temporal window. The result includes the common time bins and a dictionary mapping
               channel pairs to their corresponding histograms.
+
+        Notes:
+        - The function estimates each channel’s average firing rate from the start of the selected window
+          through the bin containing the last observed spike, then uses those rates to select channels for the histograms.
         """
         from cl.analysis._metrics import _analyse_spike_triggered_histogram
         return _analyse_spike_triggered_histogram(
@@ -635,20 +645,36 @@ class RecordingView:
             min_firing_rate_threshold_hz = min_firing_rate_threshold_hz
             )
 
+    class FunctionalConnectivityMode(StrEnum):
+        """Modes for analysing functional connectivity."""
+
+        SIGNED_ADJACENCY_MATRIX   = "SIGNED_ADJACENCY_MATRIX"
+        """Preserves a signed adjacency matrix for all calculations."""
+
+        ABSOLUTE_ADJACENCY_MATRIX = "ABSOLUTE_ADJACENCY_MATRIX"
+        """Converts adjacency matrix to absolute values for all calculations."""
+
     def analyse_functional_connectivity(
         self,
-        bin_size_sec         : float,
-        correlation_threshold: float = 0.6,
+        bin_size_sec             : float,
+        correlation_threshold    : float = 0.6,
+        *,
+        mode                     : "RecordingView.FunctionalConnectivityMode" = FunctionalConnectivityMode.SIGNED_ADJACENCY_MATRIX,
+        random_seed              : int   = 42,
         ) -> AnalysisResultsFunctionalConnectivity:
         """
         Compute functional connectivity (based on Pearson correlation) and
         summary graph metrics from spike data.
 
         Args:
-            bin_size_sec:           Size of each time bin in seconds.
-            correlation_threshold:  Absolute correlation threshold in [0, 1]. Only connections where
-                                    Pearson correlation >= correlation_threshold are kept as graph edges.
-                                    Use 0.0 to keep the full weighted correlation matrix.
+            bin_size_sec:              Size of each time bin in seconds. The value must represent at least
+                                       one sample frame.
+            correlation_threshold:     Absolute correlation threshold in [0, 1]. Only connections where
+                                       absolute Pearson correlation >= correlation_threshold are kept as graph edges.
+                                       Use 0.0 to keep the full weighted correlation matrix.
+            mode:                      One of `RecordingView.FunctionalConnectivityMode`, defaults to
+                                       "SIGNED_ADJACENCY_MATRIX".
+            random_seed:               Seed for reproducible Louvain community detection.
 
         Returns:
             `cl.analysis.AnalysisResultsFunctionalConnectivity`:
@@ -658,12 +684,33 @@ class RecordingView:
               metrics are provided as baseline summaries using default parameters; users requiring fine-tuned or
               domain-specific network analysis are encouraged to directly use the returned connectivity matrix to
               recompute graph metrics with custom methods and parameter settings.
+
+        Notes:
+        - Uses a full signed graph when mode is "SIGNED_ADJACENCY_MATRIX".
+        - When mode is "ABSOLUTE_ADJACENCY_MATRIX", the adjacency matrix is converted to absolute values and will be applied
+          to all functional connectivity metrics (Wang et al., 2011).
+        - Modularity uses the `python-louvain` implementation, which raises `ValueError`
+          if any node has negative weighted degree. This exception is caught, leaving `graph_partition` empty
+          and `modularity_index` at its default value of `0.0`.
+        - Betweenness uses the `networkx` implementation and converts correlation `r` to distance `1/r` (Rubinov & Sporns, 2010).
+          Since edge weights must be greater than zero, only positive-correlation edges are used when using signed mode.
+          Note that when setting `correlation_threshold` to zero or a very small value, `1/r`
+          can produce very large distances.
+
+        References:
+        - Rubinov, M., & Sporns, O. (2010). Complex network measures of brain connectivity: Uses and interpretations.
+          NeuroImage, 52(3), 1059–1069.
+        - Wang, J. H., Zuo, X. N., Gohel, S., Milham, M. P., Biswal, B. B., & He, Y. (2011). Graph Theoretical Analysis of
+          Functional Brain Networks: Test-Retest Evaluation on Short- and Long-Term Resting-State Functional MRI Data.
+          PLoS ONE, 6(7), e21976.
         """
         from cl.analysis._metrics import _analyse_functional_connectivity
         return _analyse_functional_connectivity(
-            recording             = self,
-            bin_size_sec          = bin_size_sec,
-            correlation_threshold = correlation_threshold
+            recording                 = self,
+            bin_size_sec              = bin_size_sec,
+            correlation_threshold     = correlation_threshold,
+            mode                      = mode,
+            random_seed               = random_seed,
             )
 
     #
@@ -671,6 +718,7 @@ class RecordingView:
     #
 
     @staticmethod
+    @deprecated("cl.util.plot_spike")
     def plot_spike(
         spike:      tuple[int, int, np.ndarray[tuple[int], np.dtype[np.float64]]] | Spike,
         figsize:    tuple[int, int]            = (6, 2),
@@ -691,62 +739,16 @@ class RecordingView:
         Return:
             Axes: Axes on which the plot was drawn.
 
-        For example:
-
-        ```python
-        from cl import RecordingView
-        recording = RecordingView(file_path)
-
-        # Plot the largest N spikes
-        N = 5
-        largest_spikes = sorted(
-            recording.spikes[:],
-            key     = lambda spike: max(spike["samples"]) - min(spike["samples"]),
-            reverse = True
-            )[:N]
-
-        for spike in largest_spikes:
-            recording.plot_spike(spike)
-        ```
+        @private -- hide from docs
         """
-        import matplotlib.pyplot as plt
-        from matplotlib.gridspec import GridSpec
-        import matplotlib.ticker as ticker
-
-        if isinstance(spike, np.void) or isinstance(spike, tuple):
-            timestamp, channel, samples = spike
-        else:
-            timestamp = spike.timestamp
-            channel   = spike.channel
-            samples   = spike.samples
-
-        def uV_formatter(value, pos) -> str:
-            """ A function to be passed to matplotlib.ticker.FuncFormatter to format value as microvolts. """
-            return f"{value} µV"
-
-        if ax is None:
-            # Create figure and axes if not provided
-            fig = plt.figure(figsize=figsize)
-            gs  = GridSpec(nrows=1, ncols=1)
-            ax  = fig.add_subplot(gs[0, 0])
-        else:
-            fig = None
-
-        ax.plot(samples)
-        ax.axvline(x=25, color="gray", linestyle=":", linewidth=1)
-        ax.yaxis.set_major_formatter(ticker.FuncFormatter(uV_formatter))
-
-        if title is None:
-            title = f"Spike on Channel {channel} at Timestamp {timestamp}"
-        ax.set_xlabel(title)
-
-        if save_path is None and fig is not None:
-            fig.tight_layout()
-            plt.show(block=True)
-        else:
-            plt.savefig(str(save_path), bbox_inches="tight")
-
-        return ax
+        from cl.util import plot_spike
+        return plot_spike(
+            spike     = spike,
+            figsize   = figsize,
+            title     = title,
+            save_path = save_path,
+            ax        = ax
+        )
 
     def plot_spikes_and_stims(
         self,
@@ -768,7 +770,7 @@ class RecordingView:
         """
         import matplotlib.pyplot as plt
         from matplotlib.gridspec import GridSpec
-        from ..analysis._plots import _plot_spikes_and_stims_raster
+        from .analysis._plots import _plot_spikes_and_stims_raster
 
         sampling_frequency       = self.attributes["frames_per_second"]
         duration_seconds         = self.attributes["duration_seconds"]

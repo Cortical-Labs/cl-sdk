@@ -1,9 +1,30 @@
+import ipaddress
 import json
 import os
 import uuid
 from pathlib import Path
 
 from ..util import in_vscode
+from ._tcp_relay import get_device_http_relay_port as _get_device_http_relay_port
+
+def _get_vscode_ssh_host() -> str | None:
+    """Return the SSH server host for a remote VS Code session."""
+    if not in_vscode():
+        return None
+
+    ssh_connection = os.environ.get('SSH_CONNECTION', '').split()
+    if len(ssh_connection) < 3:
+        return None
+
+    return ssh_connection[2]
+
+def _format_url_host(host: str) -> str:
+    """Bracket an IPv6 literal for use in a URL authority."""
+    try:
+        is_ipv6 = ipaddress.ip_address(host).version == 6
+    except ValueError:
+        is_ipv6 = False
+    return f'[{host}]' if is_ipv6 else host
 
 def _generate_iframe(
     unique_id     : str,
@@ -11,6 +32,7 @@ def _generate_iframe(
     iframe_content: str | None = None,
     iframe_src    : str | None = None,
     sandbox       : str | None = None,
+    relay_port    : int | None = None,
 ):
     if iframe_content is not None and iframe_src is not None:
         raise ValueError("Only one of iframe_content or iframe_src should be provided.")
@@ -20,22 +42,26 @@ def _generate_iframe(
         iframe_content = iframe_content.replace('&', '&amp;').replace('"', '&quot;')
 
     if iframe_src is not None and in_vscode():
-        # Try to extract the device IP that the VSCode server is accessing to via the 'SSH_CONNECTION' env var
-        device_ip = 'localhost'
-        if 'SSH_CONNECTION' in os.environ:
-            ssh_connection = os.environ['SSH_CONNECTION']
-            device_ip      = ssh_connection.split(' ')[2]
+        import cl
 
-        port_str = ''
-        try:
-            from ..neurons import Neurons
-            port = Neurons._get_http_port()
-            if port:
-                port_str = f':{port}'
-        except Exception:
-            pass
+        if cl.is_simulator():
+            port = None
+            try:
+                from ..neurons import Neurons
+                port = Neurons._get_http_port()
+            except Exception:
+                pass
 
-        iframe_src = f"http://{device_ip}{port_str}/{iframe_src.lstrip('/')}"
+            device_host = _format_url_host(_get_vscode_ssh_host() or 'localhost')
+        else:
+            # VS Code can forward this newly-opened high port to the client. The
+            # relay targets nginx on device port 80, retaining its HTTP and
+            # WebSocket routing without needing a browser-reachable device host.
+            device_host = 'localhost'
+            port        = _get_device_http_relay_port(relay_port)
+
+        port_str = f':{port}' if port else ''
+        iframe_src = f"http://{device_host}{port_str}/{iframe_src.lstrip('/')}"
 
     return f"""
 <iframe
@@ -151,6 +177,7 @@ def _generate_wrapper_script(
     """Generate the wrapper script that handles layout and event forwarding."""
     script_dir            = Path(__file__).parent
     layout_handler        = Path(script_dir / 'layout_handler.mjs').read_text(encoding='utf-8') if use_sidebar else ""
+    ws_relay              = Path(script_dir / 'web/js/ws-relay.mjs').read_text(encoding='utf-8')
     aspect_ratio_observer = _generate_aspect_ratio_observer(unique_id, aspect_ratio) if (aspect_ratio is not None) else ""
 
     return f"""
@@ -159,10 +186,17 @@ def _generate_wrapper_script(
             {layout_handler}
             {aspect_ratio_observer}
 {_generate_message_handlers(unique_id)}
+{ws_relay}
+            createVisualiserWebSocketRelay(() => document.getElementById(iframeId));
         </script>
         """
 
-def create_iframe_visualiser(iframe_url: str, use_sidebar: bool = True, aspect_ratio: float | None = None) -> str:
+def create_iframe_visualiser(
+    iframe_url   : str,
+    use_sidebar  : bool = True,
+    aspect_ratio : float | None = None,
+    **kwargs,
+) -> str:
     """
     Create the HTML needed to display an iframe in a Jupyter notebook.
 
@@ -171,10 +205,15 @@ def create_iframe_visualiser(iframe_url: str, use_sidebar: bool = True, aspect_r
         use_sidebar: Whether to enable the sidebar layout for the visualiser, when used in Jupyter notebook/lab.
         aspect_ratio: Optional aspect ratio (width/height) for the visualiser. Only applies in sidebar mode.
     """
+    ssh_tunnel_port = kwargs.pop('ssh_tunnel_port', None)
+    if kwargs:
+        unexpected = next(iter(kwargs))
+        raise TypeError(f"create_iframe_visualiser() got an unexpected keyword argument '{unexpected}'")
+
     unique_id = str(uuid.uuid4())
 
     return f"""
-{_generate_iframe(unique_id, iframe_src=iframe_url)}
+{_generate_iframe(unique_id, iframe_src=iframe_url, relay_port=ssh_tunnel_port)}
 {_generate_wrapper_script(unique_id, use_sidebar, aspect_ratio)}
 """
 
@@ -185,6 +224,7 @@ def create_visualiser(
     data_streams   : list[str]  | None = None,
     use_sidebar    : bool              = True,
     aspect_ratio   : float | None      = None,
+    **kwargs,
 ) -> str:
     """
     Create the HTML needed to display a custom visualiser in a Jupyter notebook, using the built-in data stream Javascript engine.
@@ -196,6 +236,10 @@ def create_visualiser(
         use_sidebar: Whether to enable the sidebar layout for the visualiser, when used in Jupyter notebook/lab.
         aspect_ratio: Optional aspect ratio (width/height) for the visualiser. Only applies in sidebar mode.
     """
+    ssh_tunnel_port = kwargs.pop('ssh_tunnel_port', None)
+    if kwargs:
+        unexpected = next(iter(kwargs))
+        raise TypeError(f"create_visualiser() got an unexpected keyword argument '{unexpected}'")
 
     # Create a unique id for the parent div. It is also used
     # to defeat the js import cache within vscode.
@@ -221,16 +265,16 @@ def create_visualiser(
 
     script_dir = Path(__file__).parent
 
-    # Only read the SDK's bundled JS when NOT on device. On device, the web server
-    # serves its own versions of these files which are designed for that context.
-    msgpack_source = None
-    engine         = None
+    # Read the SDK's bundled JS for inlining.
+    msgpack_source = Path(script_dir / 'web' / 'js' / 'msgpack-lite-numpy.js').read_text(encoding='utf-8')
+    engine         = Path(script_dir / 'web' / 'js' / 'engine.mjs').read_text(encoding='utf-8')
+    websocket_port = None
     if not running_on_device:
+        # Make sure the simulator services are running so the visualiser can connect to the data streams.
         from cl import Neurons
-        msgpack_source = Path(script_dir / 'web' / 'msgpack-lite-numpy.js').read_text(encoding='utf-8')
-        engine         = Path(script_dir / 'web' / 'engine.mjs').read_text(encoding='utf-8')
         neurons = Neurons._get_instance()
         neurons._start_simulator_services()
+        websocket_port = Neurons._get_ws_port()
 
     # Load the visualiser code.
     mjs = Path(javascript_file).read_text(encoding='utf-8')
@@ -239,32 +283,67 @@ def create_visualiser(
     if html_file is not None:
         html = Path(html_file).read_text(encoding='utf-8')
 
-    ssh_ip = None
-    if in_vscode() and 'SSH_CONNECTION' in os.environ:
-        ssh_connection = os.environ['SSH_CONNECTION']
-        ssh_ip         = ssh_connection.split(" ")[2]
+    remote_vscode    = in_vscode()
+    device_http_port = (
+        _get_device_http_relay_port(ssh_tunnel_port)
+        if running_on_device and remote_vscode
+        else None
+    )
+    ssh_host = (
+        'localhost'
+        if running_on_device and remote_vscode
+        else _get_vscode_ssh_host()
+    )
 
-    # Get the HTTP server URL so the inline engine can fetch /_/config
-    config_base_url = None
-    try:
-        from cl.neurons import Neurons
-        http_port = Neurons._get_http_port()
-        if http_port:
-            config_base_url = f"http://{ssh_ip or 'localhost'}:{http_port}"
-    except Exception:
-        pass
+    # VS Code forwards remote ports through localhost in its webview. The SDK's
+    # simulator services bind to loopback, so their SSH address is not directly
+    # reachable from the client even though the device services are.
+    websocket_host = ssh_host if running_on_device and ssh_host else 'localhost'
+    if ':' in websocket_host and not websocket_host.startswith('['):
+        websocket_host = f'[{websocket_host}]'
 
-    # On device, include the dashboard stylesheet from the device's web server
-    device_stylesheet = ''
+    device_hostname = None
+    device_ws_protocol = None
     if running_on_device:
-        stylesheet_host   = f"http://{ssh_ip}" if ssh_ip else ""
-        device_stylesheet = f'<link rel="stylesheet" href="{stylesheet_host}/css/dashboard/style.css">'
+        if device_http_port:
+            device_hostname = f'localhost:{device_http_port}'
+            device_ws_protocol = 'ws'
+        elif ssh_host:
+            device_hostname = websocket_host
+            device_ws_protocol = 'ws'
+    elif websocket_port:
+        device_hostname = f"{websocket_host}:{websocket_port}"
+        device_ws_protocol = 'ws'
+        if ssh_host:
+            print(
+                f"CL visualiser: using VS Code port forwarding for the remote SDK at http://localhost:{websocket_port}. "
+                f"If the visualiser does not connect, forward remote port {websocket_port} "
+                "in VS Code's Ports view."
+            )
+
+    # HTTP server URL so the inlined engine can fetch /_/config (simulator only;
+    # on device the engine derives the WebSocket URL from the page instead).
+    config_base_url = None
+    if not (ssh_host and not running_on_device):
+        try:
+            from cl.neurons import Neurons
+            http_port = Neurons._get_http_port()
+            if http_port:
+                config_base_url = f"http://{websocket_host}:{http_port}"
+        except Exception:
+            pass
+
+    # Inline shared stylesheets because the sandboxed opaque-origin iframe can't
+    # reliably load them via external <link> elements.
+    visualiser_common_css = Path(script_dir / 'web' / 'css' / 'common.css').read_text(encoding='utf-8')
+    visualiser_base_css   = Path(script_dir / 'web' / 'css' / 'applications' / 'visualiser-base.css').read_text(encoding='utf-8')
+    visualiser_stylesheet = f"<style>{visualiser_common_css}\n{visualiser_base_css}</style>"
 
     _page_head = f"""
 <!DOCTYPE html>
 <html>
 <head>
-    {device_stylesheet}
+    {visualiser_stylesheet}
     <style>
         html, body {{
             margin: 0;
@@ -272,7 +351,6 @@ def create_visualiser(
             overflow: hidden;
             width: 100%;
             min-height: 100%;
-            font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
         }}
         #{unique_id} {{
             width: 100%;
@@ -331,29 +409,33 @@ def create_visualiser(
         }});"""
 
     if running_on_device:
-        # On device: load msgpack and engine from the web server's served endpoints.
-        # vis.mjs is loaded as a classic (non-module) script so its declarations
-        # (function createVisualiser, const dataStreams, ...) are visible to engine.mjs.
-        # Each classic script tag shares the same global environment, so engine.mjs
-        # can read uniqueId and createVisualiser defined in the preceding script tags.
+        # On device the iframe is sandboxed (opaque origin), so every resource must be
+        # inlined — external <script src>/<link> requests are cookie-less and can be
+        # rejected by an authenticating proxy. Classic (non-module) script tags share
+        # one global scope, so engine.mjs can see uniqueId / createVisualiser /
+        # dataStreams declared in the preceding tags.
+        msgpack_tag = f"<script>{msgpack_source}</script>"
+        engine_tag  = f"<script>{engine}</script>"
+
         iframe_content = f"""{_page_head}
-    <script src="/js/msgpack-lite-numpy.js"></script>
+    {msgpack_tag}
     <script>
         const uniqueId = '{unique_id}';
         const dataStreams = {json.dumps(data_streams or [])};
-        const sshIp = {json.dumps(ssh_ip)};
+        const sshIp = {json.dumps(ssh_host)};
+        const configBaseUrl = null;
 
         // Provide hostname and WebSocket protocol for the sandboxed iframe,
         // since location.hostname is unavailable with an opaque origin.
         // document.baseURI is inherited from the parent document regardless of sandbox.
         const _baseUrl = new URL(document.baseURI);
-        const deviceHostname   = _baseUrl.hostname || 'localhost';
-        const deviceWsProtocol = _baseUrl.protocol === 'https:' ? 'wss' : 'ws';
+        const deviceHostname   = {json.dumps(device_hostname)} || _baseUrl.host || 'localhost';
+        const deviceWsProtocol = {json.dumps(device_ws_protocol)} || (_baseUrl.protocol === 'https:' ? 'wss' : 'ws');
     </script>
     <script>
         {mjs}
     </script>
-    <script src="/js/engine.mjs"></script>
+    {engine_tag}
     <script>
         {_resize_scroll_handlers}
     </script>
@@ -366,8 +448,10 @@ def create_visualiser(
         {msgpack_source}
         const uniqueId = '{unique_id}';
         const dataStreams = {json.dumps(data_streams or [])};
-        const sshIp = {json.dumps(ssh_ip)};
+        const sshIp = {json.dumps(ssh_host)};
         const configBaseUrl = {json.dumps(config_base_url)};
+        const deviceHostname = {json.dumps(device_hostname)};
+        const deviceWsProtocol = {json.dumps(device_ws_protocol)};
         {mjs}
         {engine}
 

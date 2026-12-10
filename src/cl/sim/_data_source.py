@@ -523,24 +523,36 @@ class LiveSimulatorDataSource(SimulatorDataSource):
                     f"expected timestamp {self._read_timestamp}, got {from_timestamp}"
                 )
 
-            deadline = time.monotonic() + self._read_timeout_seconds
-            while self._available_frames < frame_count and not self._live_closed:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"Timed out waiting for {frame_count} live frames "
-                        f"at timestamp {from_timestamp}"
-                    )
-                self._condition.wait(timeout=remaining)
+            deadline         = time.monotonic() + self._read_timeout_seconds
+            frames           = np.empty((frame_count, self._metadata.channel_count), dtype=np.int16)
+            spikes           = []
+            frames_read      = 0
+            read_timestamp   = from_timestamp
 
-            if self._available_frames < frame_count:
-                raise RuntimeError("Live data source closed before enough frames were available")
+            # Read data in chunks limited by max_buffer_frames
+            while frames_read < frame_count:
+                while self._available_frames == 0 and not self._live_closed:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out waiting for {frame_count} live frames "
+                            f"at timestamp {from_timestamp}"
+                        )
+                    self._condition.wait(timeout=remaining)
 
-            frames = self._pop_live_frames(frame_count)
-            to_timestamp = from_timestamp + frame_count
-            spikes = self._pop_live_spikes(from_timestamp, to_timestamp)
-            self._read_timestamp = to_timestamp
-            self._condition.notify_all()
+                if self._available_frames == 0:
+                    raise RuntimeError("Live data source closed before enough frames were available")
+
+                chunk_count = min(self._available_frames, frame_count - frames_read)
+                chunk_to_timestamp = read_timestamp + chunk_count
+                frames[frames_read:frames_read + chunk_count] = self._pop_live_frames(chunk_count)
+                spikes.extend(self._pop_live_spikes(read_timestamp, chunk_to_timestamp))
+                self._read_timestamp = chunk_to_timestamp
+                self._condition.notify_all()
+
+                frames_read    += chunk_count
+                read_timestamp  = chunk_to_timestamp
+
             return DataSourceBatch(frames=frames, spikes=spikes)
 
     def _emit_live_batch(self, batch: DataSourceBatch) -> None:
@@ -672,196 +684,47 @@ class _SimulatorDataSourceSpec:
 class FileRecordingDataSource(SimulatorDataSource):
     """Built-in source that loops an HDF5 recording file."""
 
-    def __init__(
-        self,
-        replay_file_path   : str | Path,
-        replay_start_offset: int = 0,
-    ):
+    def __init__(self, replay_file_path: str | Path, replay_start_offset: int = 0):
         from cl.util import RecordingView
+        from .._sim._recording_reader import RecordingFileMetadata, RecordingReader
 
-        self._replay_file_path    = str(replay_file_path)
         self._replay_start_offset = int(replay_start_offset)
-        self._recording_view    : RecordingView | None = None
-        self._spike_timestamps  : np.ndarray | None    = None
-        self._frame_cache       : np.ndarray | None    = None
-        self._frame_cache_start : int                  = 0
-        self._frame_cache_end   : int                  = 0
-        self._warned_no_samples : bool                 = False
-
-        with RecordingView(self._replay_file_path) as recording:
-            attrs: dict[str, Any] = dict(recording.attributes)
-
-        self._metadata = SimulatorDataSourceMetadata(
-            channel_count      = int(attrs["channel_count"]),
-            frames_per_second  = int(attrs["frames_per_second"]),
-            uV_per_sample_unit = float(attrs["uV_per_sample_unit"]),
-            start_timestamp    = int(attrs["start_timestamp"]),
-            duration_frames    = int(attrs["duration_frames"]),
-        )
-
-        if self._metadata.duration_frames is None or self._metadata.duration_frames <= 0:
-            raise ValueError("Replay recording duration_frames must be positive")
-
-        self._frame_cache_frames = max(
-            1,
-            min(
-                self._metadata.duration_frames,
-                int(self._metadata.frames_per_second * 0.25),
-            ),
-        )
+        self._reader = RecordingReader(replay_file_path)
+        with RecordingView(str(replay_file_path)) as recording:
+            metadata = RecordingFileMetadata.from_recording(recording)
+        self._metadata = SimulatorDataSourceMetadata(**asdict(metadata))
 
     @property
     def metadata(self) -> SimulatorDataSourceMetadata:
         return self._metadata
 
     def open(self) -> None:
-        from cl.util import RecordingView
-
-        self._recording_view = RecordingView(self._replay_file_path)
-        self._load_spike_timestamps()
+        self._reader.open()
 
     def close(self) -> None:
-        if self._recording_view is not None:
-            self._recording_view.close()
-            self._recording_view = None
-        self._spike_timestamps = None
-        self._frame_cache = None
+        self._reader.close()
 
     def read(self, from_timestamp: int, frame_count: int) -> DataSourceBatch:
-        return DataSourceBatch(
-            frames = self._read_frames(from_timestamp, frame_count),
-            spikes = self._read_spikes(from_timestamp, frame_count),
-        )
-
-    def _load_spike_timestamps(self) -> None:
-        if self._recording_view is None or self._recording_view.spikes is None:
-            self._spike_timestamps = np.array([], dtype=np.int64)
-            return
-
-        spikes = self._recording_view.spikes
-        try:
-            self._spike_timestamps = spikes.col("timestamp").astype(np.int64)
-        except (AttributeError, KeyError):
-            spike_count = len(spikes)
-            self._spike_timestamps = np.zeros(spike_count, dtype=np.int64)
-            for i in range(spike_count):
-                self._spike_timestamps[i] = int(spikes[i]["timestamp"])
-
-    def _read_frames(self, from_timestamp: int, frame_count: int) -> np.ndarray:
-        recording_has_samples = self._recording_view is not None and self._recording_view.samples is not None
-        if not recording_has_samples:
-            if not self._warned_no_samples:
-                self._warned_no_samples = True
-                _logger.warning(
-                    "Replay recording %s has no sample data; producing zero-valued frames",
-                    self._replay_file_path,
-                )
-            return np.zeros((frame_count, self._metadata.channel_count), dtype=np.int16)
-
-        file_duration = self._metadata.duration_frames
-        assert file_duration is not None
-
-        elapsed   = from_timestamp - self._metadata.start_timestamp
-        file_pos  = elapsed + self._replay_start_offset
-        start_idx = file_pos % file_duration
-
+        duration = self._metadata.duration_frames
+        assert duration is not None
+        cursor = from_timestamp - self._metadata.start_timestamp + self._replay_start_offset
         frames = np.empty((frame_count, self._metadata.channel_count), dtype=np.int16)
+        spikes: list[DataSourceSpike] = []
         filled = 0
-        idx    = start_idx
         while filled < frame_count:
-            take = min(frame_count - filled, file_duration - idx)
-            frames[filled:filled + take] = self._read_frame_slice(idx, take)
-            filled += take
-            idx = 0
-        return frames
-
-    def _read_frame_slice(self, start_idx: int, frame_count: int) -> np.ndarray:
-        if frame_count <= 0:
-            return np.empty((0, self._metadata.channel_count), dtype=np.int16)
-
-        end_idx = start_idx + frame_count
-        if (
-            self._frame_cache is None or
-            start_idx < self._frame_cache_start or
-            end_idx > self._frame_cache_end
-        ):
-            assert self._recording_view is not None and self._recording_view.samples is not None
-            file_duration = self._metadata.duration_frames
-            assert file_duration is not None
-            cache_end = min(
-                file_duration,
-                start_idx + max(self._frame_cache_frames, frame_count),
-            )
-            self._frame_cache = np.asarray(
-                self._recording_view.samples[start_idx:cache_end],
-                dtype=np.int16,
-            )
-            self._frame_cache_start = start_idx
-            self._frame_cache_end   = cache_end
-
-        cache_start = start_idx - self._frame_cache_start
-        return self._frame_cache[cache_start:cache_start + frame_count]
-
-    def _read_spikes(
-        self,
-        from_timestamp: int,
-        frame_count   : int,
-    ) -> list[DataSourceSpike]:
-        if (
-            self._recording_view is None or
-            self._recording_view.spikes is None or
-            self._spike_timestamps is None or
-            len(self._spike_timestamps) == 0
-        ):
-            return []
-
-        file_duration = self._metadata.duration_frames
-        assert file_duration is not None
-
-        result: list[DataSourceSpike] = []
-
-        elapsed            = from_timestamp - self._metadata.start_timestamp
-        offset_from_ts_25k = elapsed + self._replay_start_offset
-        cursor             = offset_from_ts_25k
-        end_cursor         = offset_from_ts_25k + frame_count
-
-        while cursor < end_cursor:
-            loop_count, left_ts = divmod(cursor, file_duration)
-            take     = min(end_cursor - cursor, file_duration - left_ts)
-            right_ts = left_ts + take
-
-            left_idx  = np.searchsorted(self._spike_timestamps, left_ts, side="left")
-            right_idx = np.searchsorted(self._spike_timestamps, right_ts, side="left")
-
-            for i in range(left_idx, right_idx):
-                replay_spike = self._recording_view.spikes[i]
-                spike_file_ts = int(replay_spike["timestamp"])
-
-                spike_elapsed = (
-                    spike_file_ts
-                    + loop_count * file_duration
-                    - self._replay_start_offset
-                )
-                spike_ts = spike_elapsed + self._metadata.start_timestamp
-
-                spike_samples = (
-                    replay_spike["samples"]
-                    if replay_spike.dtype.names and "samples" in replay_spike.dtype.names
-                    else np.zeros(SPIKE_SAMPLES_TOTAL, dtype=np.float32)
-                )
-
-                result.append(
-                    DataSourceSpike(
-                        timestamp           = spike_ts,
-                        channel             = int(replay_spike["channel"]),
-                        channel_mean_sample = float(np.mean(spike_samples)),
-                        samples             = np.ascontiguousarray(spike_samples, dtype=np.float32),
-                    )
-                )
-
-            cursor += take
-
-        return result
+            loop_count, start = divmod(cursor, duration)
+            count = min(frame_count - filled, duration - start)
+            frames[filled:filled + count] = self._reader.read_frames(start, count)
+            timestamp_offset = self._metadata.start_timestamp + loop_count * duration - self._replay_start_offset
+            spikes.extend(DataSourceSpike(
+                timestamp           = spike.timestamp,
+                channel             = spike.channel,
+                channel_mean_sample = spike.channel_mean_sample,
+                samples             = spike.samples,
+            ) for spike in self._reader.read_spikes(start, start + count, timestamp_offset))
+            cursor += count
+            filled += count
+        return DataSourceBatch(frames=frames, spikes=spikes)
 
 class RandomDataSource(SimulatorDataSource):
     """
@@ -1104,7 +967,10 @@ class RandomDataSource(SimulatorDataSource):
         return (
             frame,
             channel,
-            np.ascontiguousarray(window * self._uV_per_sample_unit, dtype=np.float32),
+            np.ascontiguousarray(
+                (window.astype(np.float32) - self._sample_mean) * self._uV_per_sample_unit,
+                dtype = np.float32,
+            ),
         )
 
     def _spike_threshold_value(self) -> float:

@@ -47,8 +47,9 @@ class WebStaticHandler(http.server.SimpleHTTPRequestHandler):
         # Decode URL encoding
         path = unquote(path)
 
-        # Handle /visualiser prefix
-        if path.startswith("/visualiser"):
+        # Handle /visualiser and its descendants only. A raw startswith check
+        # would also accept unrelated paths such as /visualiser-other.
+        if path == "/visualiser" or path.startswith("/visualiser/"):
             # Remove /visualiser prefix and map to web directory
             relative_path = path[11:].lstrip("/")  # Remove '/visualiser' and any leading slash
 
@@ -56,7 +57,13 @@ class WebStaticHandler(http.server.SimpleHTTPRequestHandler):
                 relative_path = "index.html"
 
             if self.web_directory:
-                return str(self.web_directory / relative_path)
+                web_directory = self.web_directory.resolve()
+                resolved_path = (web_directory / relative_path).resolve()
+                try:
+                    resolved_path.relative_to(web_directory)
+                except ValueError:
+                    return ""
+                return str(resolved_path)
 
         # Return empty for non-visualiser paths (will result in 404)
         return ""
@@ -85,7 +92,7 @@ class WebStaticHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         # Only serve files under /visualiser
-        if not path.startswith("/visualiser"):
+        if path != "/visualiser" and not path.startswith("/visualiser/"):
             self.send_error(404, "Not Found")
             return
 

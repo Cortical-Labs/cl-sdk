@@ -243,6 +243,8 @@ class ChannelStimQueue[T]:
         prune_before  : int,
         from_timestamp: int,
         to_timestamp  : int,
+        *,
+        keep_last_before: bool = False,
     ) -> list[tuple[int, int, T]]:
         """
         Remove stims with timestamp < prune_before, then return (without removing)
@@ -251,6 +253,9 @@ class ChannelStimQueue[T]:
         This is equivalent to calling pop_until(prune_before) followed by
         get_stims_in_range(from_timestamp, to_timestamp), but iterates the
         channel dict only once instead of twice.
+
+        With keep_last_before=True, retain the last older entry per channel so
+        callers can preserve an interval spanning the retention boundary.
 
         Assumes prune_before <= from_timestamp (which holds when pruning by the
         ring-buffer retention window and reading within that window).
@@ -266,6 +271,8 @@ class ChannelStimQueue[T]:
 
             # Prune entries before the retention window
             prune_idx = bisect.bisect_left(stim_list, prune_before, key=_TIMESTAMP_KEY)
+            if keep_last_before:
+                prune_idx = max(0, prune_idx - 1)
             if prune_idx:
                 del stim_list[:prune_idx]
                 self._total_count -= prune_idx
